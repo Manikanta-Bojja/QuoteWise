@@ -7,7 +7,8 @@
  * - 429 daily quota (quota id with "PerDay"): not retried; reported as exhausted.
  * - 500 / 502 / 503 / 504, and network failures the SDK marks retryable (e.g. a timeout before
  *   any response): transient, bounded exponential backoff.
- * - Anything else (400 schema errors, 401/403 key problems, bad JSON): never retried.
+ * - Anything else (400 schema errors, 401/403 key problems, bad JSON, our own request timeout
+ *   in extract.ts): never retried.
  */
 import { APICallError, RetryError } from "ai";
 

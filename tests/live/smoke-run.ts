@@ -3,7 +3,9 @@
  * (`tests/smoke-guard.test.ts`), so the guard checks exactly what the live test runs.
  *
  * - One attempt only (`SINGLE_ATTEMPT`): no retry on any error.
- * - The raw response is written to disk before it is parsed.
+ * - The request is cancelled after 240 s (`DEFAULT_REQUEST_TIMEOUT_MS`) if Google does not answer.
+ * - "request_started" is logged before the request; the response / error / timeout as it happens,
+ *   before anything is parsed.
  * - `checkSmoke` lists every problem at once (domain values AND the raw key names), so one
  *   call tells us everything; nothing needs calling again to see the next failure.
  */
@@ -16,13 +18,14 @@ export const SMOKE_TEXT = "Bhai 3 ply 10x8x4 ka rate 13 rupaye per piece, GST al
 export const NEW_KEYS = ["weight", "size", "delivery", "validity"] as const;
 export const OLD_KEYS = ["weight_kg", "size_l", "size_w", "size_h", "delivery_kind", "validity_days"] as const;
 
-export async function runSmoke(options: { resultsDir?: string; outputMode?: "json" | "schema" } = {}) {
+export async function runSmoke(options: { resultsDir?: string; outputMode?: "json" | "schema"; requestTimeoutMs?: number } = {}) {
   const raw = rawRecorder("smoke", options.resultsDir);
   const result = await extractQuotation(SMOKE_TEXT, {
     supplierName: "Test Supplier",
     outputMode: options.outputMode,
     retry: SINGLE_ATTEMPT,
-    onModelResponse: raw.record,
+    requestTimeoutMs: options.requestTimeoutMs, // tests shorten it; live uses the 240 s default
+    onModelEvent: raw.record,
   });
   save("smoke", result, options.resultsDir);
   return { result, rawFile: raw.file };

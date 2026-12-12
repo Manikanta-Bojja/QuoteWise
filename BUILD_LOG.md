@@ -87,7 +87,7 @@ chaos_agent/
     live/live-setup.ts                key loading, retry logging, saving results
     live/smoke.live.test.ts           LIVE: one short Hinglish quote (exactly 1 request, no retry)
     live/smoke-run.ts                 the smoke procedure + checks, shared with smoke-guard
-    smoke-guard.test.ts               smoke procedure with fetch stubbed: 1 request, raw saved (no network)
+    smoke-guard.test.ts               smoke procedure with fetch stubbed: 1 request, event log, timeout cancel (no network)
     live/six-suppliers.live.test.ts   LIVE: the six challenge quotes (6 calls, in order)
     live/cases.live.test.ts           LIVE: four Hinglish/contradiction cases (4 calls)
     live/.results/                    saved live outputs (gitignored)
@@ -98,7 +98,7 @@ chaos_agent/
   package.json, tsconfig.json, .gitignore, .vercelignore
 ```
 
-Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `quotewise-gemma-extraction`, checkpoint commit `16fc2d3` (all work up to the interrupted run 2). The smoke-safety changes after it are uncommitted.
+Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `quotewise-gemma-extraction`. Commits: `16fc2d3` checkpoint (all work up to the interrupted run 2), `2322d29` smoke-test safety and response logging, then the request-timeout commit (see the last log entry).
 
 ## Setup commands
 
@@ -135,6 +135,8 @@ npx eve info                                      # resolved app info
 - Model switch: agent and extraction now use `gemma-4-26b-a4b-it` via `@ai-sdk/google`. Typecheck clean; `npm test` 97/97 (mocked); `eve info` compile ready, 10 tools, 0 diagnostics. No live Gemini call made yet (no `GOOGLE_GENERATIVE_AI_API_KEY` configured).
 - Gemma 4 compatibility: flat model schema + JSON mode + strict mapping + rate-limit retries. `npm test` 146/146 (mocked). Typecheck clean. Live: connectivity and one short Hinglish extraction verified (smoke test passed). The six-supplier live run has NOT passed (run 1 failed on format; run 2 interrupted). See the log entry below.
 - Smoke safety (no API calls made): the smoke test is single-attempt, persists the raw response before parsing, and checks the new key names. Proven against a stubbed `fetch`: one request whether Google answers 200, 429, 503, 400 or the network fails. `npm test` 158/158 (8 files). Typecheck clean.
+- Live smoke with the current key names, tried twice: a 503, then no answer within 300 s. Key names still unverified live.
+- Request timeout (no API calls made): every extraction request is aborted after 240 s. The raw log gets `request_started` before each request and `response` / `error` / `timeout` after it. Proven against a stubbed `fetch`. `npm test` 164/164 (8 files). Typecheck clean.
 
 ## Pending work and next steps
 
@@ -447,4 +449,41 @@ Typecheck clean. Scripted demo unchanged (no validation changes for all six).
   - Guard tests show the raw file exists when parsing fails and when the format check rejects the reply.
 - **New key names checked.** `checkSmoke` inspects the raw reply as well as the result. It requires the keys `weight`, `size`, `delivery` and `validity` with their `_status`/`_src`/`_note` keys, `size` as "10x8x4", `delivery` = "delivery", and `weight` and `validity` null. It flags the old keys (`weight_kg`, `size_l/w/h`, `delivery_kind`, `validity_days`) and a one-element-array wrapper. It also checks the extracted quotation (₹13 per piece, GST extra, 3-ply, 10×8×4, delivery 5 days, validity and freight unknown, the ₹12 offer kept apart). All problems are listed at once, so one call shows everything.
 - **Tests:** 158 mocked, all passing, in 8 files (the 146 before + 12 smoke-guard). Typecheck clean. No live call made.
+
+### Live smoke attempt with the current key names (2026-12-13)
+
+- Commit `2322d29` ("Add safe live extraction smoke tests and response logging"). Before committing: `git diff --check` clean, `.env.local` and `tests/live/.results/` not staged, 158/158 mocked tests and typecheck passing.
+- Ran `npm run test:live:smoke` once. Exactly one API request was made: the raw log `tests/live/.results/smoke-2026-12-12T19-31-14-057Z.raw.jsonl` has one line, attempt 1.
+- Google answered `503 UNAVAILABLE: This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.` after about 0.9 s. It was not retried, as designed for the smoke test, and the error was recorded before parsing.
+- Result: the current key names (`weight`, `size`, `delivery`, `validity`) are **still not verified** against a real Gemma response; no model output was received. The six-supplier test was not run.
+- Second attempt, same day, on request: `npm run test:live:smoke` once more. One request, per the smoke procedure proven in `tests/smoke-guard.test.ts`. **No response arrived within 300 s.** Vitest's test timeout ended the test (`TestTimeoutError: Test timed out in 300000ms`) and the process exited. No retry was made.
+- No raw file was written for this attempt. The hook fires only when a response or an error comes back, and a request that hangs produces neither. The HTTP request itself had no timeout of its own; only the test timeout stopped it.
+- Status: the current key names are **still not verified** against a real Gemma response. Over three live attempts today: one passed (old key names), one got a 503 and one got no answer in 300 s. Gemma 4 on the free tier looks unreliable at present.
+- Gap found: a hung request leaves no record. Possible fix, not yet made: abort the request after a set time via `abortSignal`, so the hook records a timeout error, and log "request sent" before the call.
+
+### Request timeout and request-start logging (2026-12-13; no API calls)
+
+This closes the gap left by the second smoke attempt, where a hung request left no record and was stopped only by vitest's test timeout.
+
+- **240 s request timeout, really cancelled.**
+  - `extractQuotation` starts a timer for each attempt (`requestTimeoutMs`, default `DEFAULT_REQUEST_TIMEOUT_MS` = 240 000).
+  - When it fires, it aborts an `AbortController` whose signal is the request's `abortSignal`, combined with any caller signal via `AbortSignal.any`. The Google provider hands that signal to `fetch`, so the HTTP request itself is aborted, not merely left waiting. The timer is cleared when the request settles.
+  - A timeout fails with the new stage `timeout` and the message "No response from the model within 240 s; request cancelled." It is not retried: it is not an HTTP error, so `retry.ts` passes it through.
+- **Event log.** The hook `onModelResponse` became `onModelEvent`, called synchronously for each attempt:
+  - `request_started` (attempt, time, timeoutMs), immediately before the request is sent;
+  - then exactly one of: `response` (raw text, including a reply that is not JSON), `error` (HTTP status / connection failure, with status code and body) or `timeout` (elapsedMs, timeoutMs, no status code).
+  - Each event carries `elapsedMs`. Timeouts are recorded distinctly from API errors.
+  - Live tests append every event to `tests/live/.results/<name>-<time>.raw.jsonl` as it happens, so even a hang leaves a `request_started` line and then a `timeout` line. `analyseQuotes` passes `onModelEvent` and `requestTimeoutMs` through. `readRawLog` reads a log back.
+- **Live test timeouts** are longer than the request timeout, so a hang is recorded, not cut off: smoke 300 s (one request), cases 300 s each, six suppliers 3 600 s (was 900 s; six requests of up to 240 s each, plus rate-limit waits).
+- **Tests** (stubbed `fetch`, `tests/smoke-guard.test.ts`, 18 tests; was 12):
+  - `request_started` is on disk when `fetch` is called.
+  - A `fetch` that never answers is aborted at the timeout. Its own signal fires with `RequestTimeoutError`, one request is made, and the stage is `timeout`.
+  - The timeout event is persisted with timeoutMs and elapsedMs and no status code.
+  - A reply arriving before the timeout is not cancelled, and the timer is cleared.
+  - A timeout is not retried even when retries are allowed.
+  - Success logs `request_started` then `response` with the raw text.
+  - 429 / 503 / 400 log `request_started` then `error` with status and body; a network failure logs `error`.
+  - A non-JSON reply logs `response` with its text.
+  - The default timeout is 240 s.
+- **Totals:** `npm test` 164/164 (8 files). Typecheck clean. No live API calls; extraction architecture and model unchanged.
 

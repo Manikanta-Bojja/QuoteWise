@@ -8,7 +8,7 @@ import { live, outputMode, rawRecorder, retry, save } from "./live-setup";
 
 const run = async (name: string, text: string) => {
   const raw = rawRecorder(`case-${name}`);
-  const r = await extractQuotation(text, { supplierName: "Test Supplier", outputMode, retry, onModelResponse: raw.record });
+  const r = await extractQuotation(text, { supplierName: "Test Supplier", outputMode, retry, onModelEvent: raw.record });
   save(`case-${name}`, r);
   if (!r.ok) throw new Error(`${r.stage}: ${r.message}`);
   return r.quotation;

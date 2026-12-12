@@ -41,15 +41,28 @@ export const DEFAULT_OUTPUT_MODE: OutputMode = "json";
 
 type Channel = Quotation["supplier"]["channel"];
 
-/** What one API attempt returned, before any parsing, mapping or validation. */
-export interface ModelResponseRecord {
-  /** 1 for the first attempt, 2 for a retry, … */
-  attempt: number;
-  at: string;
-  /** The model's raw text, when a response arrived (also when it is not valid JSON). */
-  text?: string;
-  /** Present when the attempt failed. */
-  error?: { message: string; statusCode?: number; body?: string };
+/** Each API request is cancelled (fetch aborted) if no answer arrives within this time. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 240_000;
+
+/**
+ * One event of one API attempt, reported before any parsing, mapping or validation:
+ * - request_started: written immediately before the request is sent;
+ * - response: the model's raw text arrived (also when it is not valid JSON);
+ * - error: the API or network failed (HTTP error status, connection failure);
+ * - timeout: no answer within `timeoutMs`; the request was cancelled.
+ */
+export type ModelEvent =
+  | { event: "request_started"; attempt: number; at: string; timeoutMs: number }
+  | { event: "response"; attempt: number; at: string; elapsedMs: number; text: string }
+  | { event: "error"; attempt: number; at: string; elapsedMs: number; text?: string; error: { message: string; statusCode?: number; body?: string } }
+  | { event: "timeout"; attempt: number; at: string; elapsedMs: number; timeoutMs: number; error: { message: string } };
+
+/** Thrown when our request timeout fires; the request has been aborted. */
+export class RequestTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`No response from the model within ${timeoutMs / 1000} s; request cancelled.`);
+    this.name = "RequestTimeoutError";
+  }
 }
 
 export interface ExtractOptions {
@@ -60,11 +73,14 @@ export interface ExtractOptions {
   channel?: Channel;
   outputMode?: OutputMode;
   retry?: RetryPolicy;
+  /** Per-request timeout; the request is aborted when it expires. Default 240 s. */
+  requestTimeoutMs?: number;
   /**
-   * Called synchronously after every API attempt, before the reply is parsed, so the raw
-   * response can be persisted even if parsing, mapping or validation later fails.
+   * Called synchronously for every API attempt: once just before the request is sent, and once
+   * when its response, error or timeout happens, before the reply is parsed. Lets the raw
+   * output be persisted even if parsing, mapping or validation later fails, or the run stops.
    */
-  onModelResponse?: (record: ModelResponseRecord) => void;
+  onModelEvent?: (event: ModelEvent) => void;
   abortSignal?: AbortSignal;
 }
 
@@ -73,6 +89,7 @@ export type ExtractionFailureStage =
   | "model_call"
   | "rate_limited"
   | "quota_exhausted"
+  | "timeout"
   | "unparseable_output"
   | "schema_validation";
 
@@ -133,10 +150,23 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
 
   let reply: unknown;
   try {
-    const call = { model: options.model ?? DEFAULT_EXTRACTION_MODEL, system: EXTRACTION_SYSTEM_PROMPT, prompt, temperature: 0, abortSignal: options.abortSignal };
+    const timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const emit = options.onModelEvent ?? (() => {});
     let attempt = 0;
     const result = await withRetry<{ output: unknown }>(async () => {
       attempt++;
+      // Our own timer aborts the request itself (the provider passes the signal to fetch).
+      const timer = new AbortController();
+      let timedOut = false;
+      const handle = setTimeout(() => {
+        timedOut = true;
+        timer.abort(new RequestTimeoutError(timeoutMs));
+      }, timeoutMs);
+      const abortSignal = options.abortSignal ? AbortSignal.any([options.abortSignal, timer.signal]) : timer.signal;
+      const call = { model: options.model ?? DEFAULT_EXTRACTION_MODEL, system: EXTRACTION_SYSTEM_PROMPT, prompt, temperature: 0, abortSignal };
+      const started = Date.now();
+      const at = () => new Date().toISOString();
+      emit({ event: "request_started", attempt, at: at(), timeoutMs });
       try {
         const r = await (mode === "schema"
           ? generateText({
@@ -151,11 +181,24 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
               providerOptions: { google: { structuredOutputs: false } },
               maxRetries: 0,
             }));
-        options.onModelResponse?.({ attempt, at: new Date().toISOString(), text: r.text });
+        emit({ event: "response", attempt, at: at(), elapsedMs: Date.now() - started, text: r.text });
         return r;
       } catch (error) {
-        options.onModelResponse?.({ attempt, at: new Date().toISOString(), ...responseOf(error) });
+        const elapsedMs = Date.now() - started;
+        if (timedOut) {
+          const timeout = new RequestTimeoutError(timeoutMs);
+          emit({ event: "timeout", attempt, at: at(), elapsedMs, timeoutMs, error: { message: timeout.message } });
+          throw timeout; // not retried: see retry.ts (not an HTTP error)
+        }
+        if (NoObjectGeneratedError.isInstance(error) && error.text !== undefined) {
+          // A reply arrived but is not JSON: log it as the response it is; parsing reports the rest.
+          emit({ event: "response", attempt, at: at(), elapsedMs, text: error.text });
+        } else {
+          emit({ event: "error", attempt, at: at(), elapsedMs, ...responseOf(error) });
+        }
         throw error;
+      } finally {
+        clearTimeout(handle);
       }
     }, options.retry);
     reply = result.output;
@@ -208,6 +251,7 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
 }
 
 function describeFailure(error: unknown, rawText: string): ExtractionResult {
+  if (error instanceof RequestTimeoutError) return { ok: false, stage: "timeout", message: error.message, rawText };
   if (error instanceof ModelCallError) {
     const f = error.failure;
     const stage = f.kind === "error" ? "model_call" : f.kind;
@@ -244,7 +288,7 @@ function describeFailure(error: unknown, rawText: string): ExtractionResult {
   return { ok: false, stage: "model_call", message: `Model call failed: ${errorMessage(error)}`, rawText };
 }
 
-function responseOf(error: unknown): Pick<ModelResponseRecord, "text" | "error"> {
+function responseOf(error: unknown): { text?: string; error: { message: string; statusCode?: number; body?: string } } {
   const e = RetryError.isInstance(error) ? error.lastError : error;
   if (NoObjectGeneratedError.isInstance(e)) return { text: e.text, error: { message: errorMessage(e) } };
   if (APICallError.isInstance(e)) return { error: { message: e.message, statusCode: e.statusCode, body: e.responseBody } };

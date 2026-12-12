@@ -52,13 +52,14 @@ const checks: Record<string, (q: Quotation) => void> = {
 };
 
 describe.skipIf(!live)("LIVE: six challenge quotes through the whole pipeline", () => {
-  it("extracts, costs, questions and compares all six", { timeout: 900_000 }, async () => {
+  // Six calls, each up to 240 s, plus rate-limit waits.
+  it("extracts, costs, questions and compares all six", { timeout: 3_600_000 }, async () => {
     const raw = rawRecorder("six-suppliers");
     const analysis = await analyseQuotes(
       challengeQuoteTexts.map((t) => ({ text: t.text, supplierName: t.supplierName, channel: t.channel })),
       meenaRequirement,
-      // Each raw response is on disk as soon as it arrives, so an interrupted run keeps it.
-      { outputMode, retry, onModelResponse: (input, _i, r) => raw.record({ ...r, label: input.supplierName }) },
+      // Each request start and raw outcome is on disk as it happens, so an interrupted run keeps it.
+      { outputMode, retry, onModelEvent: (input, _i, e) => raw.record({ ...e, label: input.supplierName }) },
     );
     save("six-suppliers", analysis);
 

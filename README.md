@@ -45,7 +45,14 @@ npm run demo -- --live       # the same with the real model
 
 Scripted tests and the scripted demo replace the model with hand-written replies. They show the code around the model works. They say nothing about how accurately a real model extracts quotes.
 
-Live tests need `GOOGLE_GENERATIVE_AI_API_KEY`, spend free-tier quota, and take one to two minutes per call. Every raw model response is written to `tests/live/.results/<name>-<time>.raw.jsonl` the moment it arrives, before parsing, and each run's result is saved there too (gitignored). You can inspect or replay them without calling the API again. `tests/smoke-guard.test.ts` (part of `npm test`, network stubbed) proves the smoke command makes exactly one request. Set `QUOTEWISE_OUTPUT_MODE=schema` to try constrained output on purpose; Gemma 4 rejects it.
+Live tests need `GOOGLE_GENERATIVE_AI_API_KEY`, spend free-tier quota, and take one to two minutes per call. Each request is cancelled if Google has not answered within 240 s; the stage is reported as `timeout`, and it is not retried.
+
+Every request is logged to `tests/live/.results/<name>-<time>.raw.jsonl` (gitignored). A `request_started` line is written just before the request is sent. Then one of these follows, before anything is parsed:
+- `response`: the raw text;
+- `error`: the HTTP status and body;
+- `timeout`.
+
+Each run's result is saved in the same folder, so you can inspect or replay it without calling the API again. `tests/smoke-guard.test.ts` (part of `npm test`, network stubbed) proves that the smoke command makes exactly one request, logs it, and really cancels a hung request. Set `QUOTEWISE_OUTPUT_MODE=schema` to try constrained output on purpose; Gemma 4 rejects it.
 
 ## Environment variables
 
