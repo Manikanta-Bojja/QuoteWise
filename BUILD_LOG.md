@@ -1,0 +1,433 @@
+# QuoteWise Build Log
+
+## What we are building
+
+QuoteWise is an [eve](https://eve.dev) agent for the hackathon problem "The Quote Chaos Agent". It takes messy supplier quotes (WhatsApp text, email, PDF, handwritten photo, Hinglish voice note, formal quotation) and turns them into a buying decision a small-business buyer can trust.
+
+Persona: Meena, a sweet-shop owner in Jaipur who needs 500 corrugated boxes (3-ply, 10x8x4 in) within three weeks, with six conflicting quotes.
+
+Expected solution:
+- Normalise quotes to a comparable landed cost for the quantity actually needed (per piece vs per kg, GST in or out, freight, minimum order, payment terms).
+- Spot hidden issues: spec mismatch (5-ply), MOQ above need, vague delivery before a deadline, quote validity, and value-adds like printing or credit.
+- Say what is unknown and what to ask each supplier.
+- Recommend who to call and what to say, with enough "why" to be trusted. The buyer decides.
+- Track follow-ups (unanswered questions, expiring quotes).
+- Never send or commit anything to a supplier without the buyer's approval.
+- Work in Hinglish and English; maths must be computed by tools, not guessed.
+
+Judged on usefulness, judgement, fit of eve features, creativity, and README clarity. Submission is a zip (without `node_modules`, `.eve`, `.output`, `.env.local`) with a README covering what it does, eve features used, how to run, env var names, and example conversations. Memory and sandbox setup are out of scope.
+
+## Architecture and technology decisions
+
+- Framework: eve 1.11.0 (Vercel, filesystem-first agents; an agent is a directory under `agent/`). Scaffolded with `eve init quotewise --non-interactive`, the documented non-interactive path.
+- Language: TypeScript (strict), Zod for tool schemas, `ai` SDK as pulled by the scaffold.
+- Model: `gemma-4-26b-a4b-it` on Google's Gemini API (Google AI Studio), called directly through `@ai-sdk/google`; one instance in `agent/lib/model.ts` serves both the eve agent and extraction. Needs `GOOGLE_GENERATIVE_AI_API_KEY`. (Phases 0–3 used the scaffold default `openai/gpt-6-luna-fast` via Vercel AI Gateway; see the model-switch log entry.)
+- Channel: default `eve` channel with `localDev()` auth (open on localhost only).
+- Runtime: Node >= 24 (scaffold said 26.x; relaxed to `>=24` because the local machine runs 24.14.1 and eve requires >=24).
+- Planned eve features (not built): tools for deterministic maths, a skill for procurement red flags, human-in-the-loop approval for outgoing messages, a schedule for follow-ups, evals to prove the comparison is right. We will only add what fits the problem.
+- No database, RAG, OCR, or frontend. Out of scope for this phase.
+- Money maths lives in plain TypeScript under `agent/lib/` (eve's place for agent-only helpers), independent of the LLM. The eve tool is a thin wrapper, so the same code is unit-tested directly.
+- Tests: Vitest (resolves the project's bundler-style imports without extra config).
+- Extraction calls the model from code with the AI SDK (`generateText` + `Output.object`), the same pattern eve's docs use for voice-note transcription; it uses the agent's model and credentials. A deterministic validation layer sits after the model, so "never guess" is enforced by code, not only by the prompt.
+- Only extraction uses a model. Validation, landed cost, questions and comparison are deterministic and unit-tested.
+- Validation is modular (Phase 3): one rule per concern under `agent/lib/quote/validation/rules/`, and all phrases (English + Hinglish) as data in `validation/lexicon.ts`, matched by one ordered-cue matcher. New wording means a lexicon entry, not a new regex.
+- Tests are split: `npm test` runs mocked/scripted tests only; `npm run test:live*` runs `tests/live/` against the real model. Scripted tests prove the code around the model, never extraction accuracy.
+- The model fills a flat model-facing schema (`model-schema.ts`), separate from the domain schema, in JSON mode with local Zod checks. Google rejects constrained output for Gemma 4 with both our schemas. A strict mapper (`map-model-output.ts`) converts the flat reply into the domain quotation; the validation rules are unchanged.
+
+## Project structure
+
+The project now lives directly in `chaos_agent/` (moved up from `chaos_agent/quotewise/`).
+
+```
+chaos_agent/
+  agent/
+    agent.ts                       model + reasoning config
+    instructions.md                system prompt (QuoteWise identity, placeholder behavior)
+    channels/eve.ts                default eve channel + auth
+    lib/quote/schema.ts            Zod quotation + requirement schemas
+    lib/quote/landed-cost.ts       deterministic landed-cost calculator
+    lib/model.ts                   the one model (Gemma 4 on Gemini API) for agent + extraction
+    lib/quote/extract.ts           text → quotation (model call, error reporting)
+    lib/quote/model-schema.ts      flat schema the model fills; reply preparation (format fixes)
+    lib/quote/map-model-output.ts  flat model reply → domain quotation fields (strict)
+    lib/quote/retry.ts             Google rate-limit / transient-error retries
+    lib/quote/validation/          deterministic checks on extracted quotations
+      index.ts                     rule runner (order documented there)
+      lexicon.ts                   English/Hinglish cue phrases (data)
+      text.ts                      normalising, sentences/clauses, cue matching
+      types.ts                     rule interfaces, issue codes, fact paths
+      rules/provenance.ts          cited words exist; numbers are written in them
+      rules/spec.ts                ply/size written as such, not from a conditional offer
+      rules/price.ts               no conditional price as main; unit must be stated
+      rules/readings.ts            GST incl/extra, freight incl/extra, dispatch/delivery
+      rules/certainty.ts           hedged or conditional wording is never confirmed
+      rules/conflicts.ts           contradictory statements → unknown + conflict
+      rules/notes.ts               ground model notes; add missed ambiguities
+    lib/quote/clarify.ts           per-supplier clarification questions
+    lib/quote/compare.ts           supplier comparison (known / estimated / unknown)
+    lib/quote/analyse.ts           pipeline: extract → validate → cost → questions → compare
+    tools/calculate_landed_cost.ts eve tool wrapping the calculator
+    tools/extract_quotation.ts     eve tool wrapping extraction
+    tools/compare_suppliers.ts     eve tool: costs, questions and comparison for quotations
+  scripts/
+    demo-pipeline.ts               end-to-end demo on the six quotes (scripted or --live)
+    replay-live.ts                 re-run saved real model replies through local code (no API)
+  tests/
+    fixtures/challenge-quotes.ts      the six suppliers as structured quotes + Meena's requirement
+    fixtures/challenge-quote-texts.ts the six supplier messages as plain text
+    fixtures/scripted-replies.ts      hand-written "faithful model" replies (SCRIPTED)
+    helpers.ts                        blank draft + validate helper
+    fixtures.test.ts                  fixtures agree with the supplier wording
+    landed-cost.test.ts               calculator
+    extraction.test.ts                extraction mechanics and failures (scripted)
+    adversarial.test.ts               misleading model outputs, contradictory quotes (scripted)
+    hinglish.test.ts                  Hindi/Hinglish wording cases (scripted)
+    pipeline.test.ts                  questions + comparison end to end (scripted)
+    model-extraction.test.ts          flat schema, mapping, format fixes, retries (scripted)
+    live/live-setup.ts                key loading, retry logging, saving results
+    live/smoke.live.test.ts           LIVE: one short Hinglish quote (1 call)
+    live/six-suppliers.live.test.ts   LIVE: the six challenge quotes (6 calls, in order)
+    live/cases.live.test.ts           LIVE: four Hinglish/contradiction cases (4 calls)
+    live/.results/                    saved live outputs (gitignored)
+  AGENTS.md / CLAUDE.md            eve-provided guidance for coding agents
+  BUILD_LOG.md                     this file
+  README.md                        short run instructions
+  .env.example                     env var names only
+  package.json, tsconfig.json, .gitignore, .vercelignore
+```
+
+Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. The scaffold created a git repo with one commit ("Initial commit from eve"); our changes are uncommitted.
+
+## Setup commands
+
+```bash
+npm install
+cp .env.example .env.local                        # then set GOOGLE_GENERATIVE_AI_API_KEY
+npm run typecheck
+npm test                                          # mocked/scripted tests only
+npm run test:live:smoke                           # LIVE: one call; run first (needs GOOGLE_GENERATIVE_AI_API_KEY)
+npm run test:live:six                             # LIVE: six suppliers, one call each, in order
+npm run test:live:cases                           # LIVE: four Hinglish/contradiction cases
+npm run test:live                                 # LIVE: all three files, one at a time (11 calls)
+npx tsx scripts/replay-live.ts tests/live/.results/six-suppliers.json   # replay saved replies, no API
+npm run demo                                      # pipeline on the six quotes, SCRIPTED model
+npm run demo -- --live                            # same with the real model
+npm run dev                                       # interactive REPL
+npm exec -- eve dev --no-ui                       # headless server at http://127.0.0.1:2000
+npx eve info                                      # resolved app info
+```
+
+## What is currently working
+
+- `npm run typecheck` passes.
+- `eve dev --no-ui` starts and prints `[DEV] ready at http://127.0.0.1:2000`.
+- `POST /eve/v1/session` returned `ok: true` with a session id.
+- `eve info`: compile ready, 0 errors, 0 warnings, instructions loaded.
+- Not verified: an actual model reply, because no `AI_GATEWAY_API_KEY` is configured in this environment.
+- Phase 1: quotation schema, landed-cost calculator, `calculate_landed_cost` tool, six fixtures. `npm test`: 21/21 pass. Typecheck clean. `eve info`: 8 tools (7 built-in + ours), 0 diagnostics.
+- Not verified: the model calling `calculate_landed_cost` in a live conversation (no model credentials).
+- Phase 2: plain-text extraction (`extract_quotation` tool), grounding checks, raw-text fixtures. `npm test`: 46 passed, 6 skipped (live). Typecheck clean. `eve info`: 9 tools, 0 diagnostics.
+- Not verified: extraction by a real model. The six live tests are written but have never run (no `AI_GATEWAY_API_KEY`).
+- Phase 3: modular semantic validation, conflicts, Hinglish cues, clarification questions, supplier comparison, `compare_suppliers` tool, demo script. `npm test`: 97 passed (6 files). `npm run test:live`: 5 skipped (no key). Typecheck clean. `eve info`: 10 tools, 0 diagnostics. `npm run demo` runs end to end in scripted mode.
+- Still not verified: any real-model extraction, and any live agent conversation.
+- Model switch: agent and extraction now use `gemma-4-26b-a4b-it` via `@ai-sdk/google`. Typecheck clean; `npm test` 97/97 (mocked); `eve info` compile ready, 10 tools, 0 diagnostics. No live Gemini call made yet (no `GOOGLE_GENERATIVE_AI_API_KEY` configured).
+- Gemma 4 compatibility: flat model schema + JSON mode + strict mapping + rate-limit retries. `npm test` 146/146 (mocked). Typecheck clean. Live: connectivity and one short Hinglish extraction verified (smoke test passed). The six-supplier live run has NOT passed (run 1 failed on format; run 2 interrupted). See the log entry below.
+
+## Pending work and next steps
+
+1. Re-run `npm run test:live:smoke`, then `npm run test:live:six` once, with the current key names (never tried live). Check results with `scripts/replay-live.ts` before calling again. Look into the ~100 s per call. Record real accuracy here.
+2. Write real agent instructions (Meena persona, Hinglish tone, never send without approval, when to recommend vs list options, always use the tools) and confirm a REPL conversation using `extract_quotation` → `compare_suppliers`.
+3. Recommendation with reasons on top of the comparison (deadline, MOQ surplus, unknowns), clearly separate from the facts.
+4. Follow-up message drafts per supplier from `questions`, with human-in-the-loop approval before anything is sent.
+5. Schedules for follow-ups (Pinnacle's unanswered question, 3-day validity); evals; final README with example conversations.
+
+## Log
+
+### Phase 0: Project initialization (2026-12-12)
+
+- Read the hackathon brief (single .docx holding problem statement and requirements).
+- Inspected eve: npm package `eve` 1.11.0, CLI `eve init [target] --non-interactive`, bundled docs in `node_modules/eve/docs`.
+- Ran `eve init quotewise --non-interactive`.
+- Replaced placeholder `agent/instructions.md` with a minimal QuoteWise identity that forbids invented numbers.
+- Added `.env.example`, rewrote `README.md`, relaxed `engines.node` to `>=24`.
+- `eve dev` auto-installed the optional devDependency `just-bash` (used by eve's built-in shell tooling); left in place.
+- Verified typecheck, dev server start, and session creation. Stopped the dev server afterwards.
+
+### Phase 1: Quotation model and landed-cost calculator (2026-12-12)
+
+**Data model** (`agent/lib/quote/schema.ts`). Every uncertain field is a `fact`:
+- `confirmed`: the supplier said it outright (optional verbatim `source`).
+- `estimated`: approximate ("approx ₹900", "about 0.32 kg") or needs reading ("all incl."). A `note` is required.
+- `unknown`: not stated. No value is allowed; Zod strips one if given.
+
+Fields: supplier name and channel; spec (ply, dimensions); quoted quantity; pricing as `per_piece`, `per_kg` (rate + weight per box) or `lump_sum` (total + quantity, needed for Om Cartons); GST (`inclusive`, or `exclusive` with an optional rate, since Pinnacle writes "+ GST" without one); freight (`included` or `extra` amount); MOQ; delivery (`delivery` vs `dispatch`, min/max days); payment terms (advance %, credit days, cash discount %); validity days; inclusions; other offers; open questions. `requirementSchema`: quantity, optional ply, dimensions and deadline in days.
+
+**Calculator** (`agent/lib/quote/landed-cost.ts`), pure, in integer paise:
+1. Billed quantity = needed quantity, raised to the MOQ if the MOQ is higher (surplus reported). MOQ unknown → flagged, unless the quote is explicitly for the needed quantity.
+2. Unit price: per piece as given; per kg = rate × weight; lump sum = total ÷ quantity, only when it covers exactly the billed quantity. Never scaled.
+3. Goods = unit × billed. GST = rate × goods when exclusive, 0 when inclusive, unknown when the treatment or the rate is not stated. Freight as stated, or unknown.
+4. Each line takes the worst status of its inputs. Totals: confirmed, estimated, known (= floor when anything is unknown), unknown items, `isComplete`. Cost per needed box = known ÷ needed boxes (so an MOQ surplus shows up in it).
+5. Flags (info/warning/blocker), each with a supplier question where one helps: MOQ, unknown price/GST/freight, estimated costs, spec mismatch or unconfirmed, delivery unknown/too late/dispatch only, advance, credit, cash discount (reported separately, not in totals), short or unknown validity, open questions. `unresolved` = the de-duplicated questions.
+
+**Decisions**
+- No assumed defaults: no 18% GST where a rate isn't given, no free delivery where it isn't mentioned, no spec where the quote doesn't name one.
+- Om's "all incl." is read as GST and delivery included, but kept `estimated` with a note.
+- Sharma's ₹12 is read as the 3-ply rate (₹19 is named as 5-ply), kept `estimated`; the 5-ply offer is in `otherOffers`.
+- Arya's "free delivery within city limits" is `estimated` included: not stated whether Meena qualifies.
+- Nilgiri gives dispatch, not delivery, time.
+- Meena's deadline is 21 days ("Diwali is three weeks away").
+- Recommendation and ranking are deliberately out of scope.
+
+**Tests** (`tests/landed-cost.test.ts`, 21): exact figures for all six suppliers; lump sum for a different quantity; per-kg without weight; missing price; MOQ at/below/above need (confirmed and estimated); ply mismatch; rotated dimensions; late delivery; paise rounding; question de-duplication; schema rejects an estimate with no note and a negative price; a value on an unknown field is dropped.
+
+**Results for 500 boxes**
+
+| Supplier | Billed | Goods | GST | Freight | Known total | Status | Per needed box |
+|---|---|---|---|---|---|---|---|
+| Kaveri Packwell | 1000 | ₹14,000 | ₹2,520 | unknown | ₹16,520+ | incomplete | ₹33.04+ |
+| Nilgiri Boxes | 500 | ₹6,750 | incl. | ~₹900 | ₹7,650 | estimated | ₹15.30 |
+| Arya Corrugators | 500 | ~₹6,720 | ~₹1,209.60 | ~free | ~₹7,929.60 | estimated | ₹15.86 |
+| Om Cartons | 500 | ₹6,500 | ~incl. | ~incl. | ₹6,500 | estimated | ₹13.00 |
+| Sharma Traders | 500 | ₹6,000 | unknown | unknown | ₹6,000+ | incomplete | ₹12.00+ |
+| Pinnacle Pack | 500 | ₹7,500 | rate unknown | unknown | ₹7,500+ | incomplete | ₹15.00+ |
+
+### Phase 2: Plain-text quotation extraction (2026-12-12)
+
+**Pipeline** (`agent/lib/quote/extract.ts`, `extractQuotation(rawText, options)`):
+1. Empty text fails at once (`empty_input`).
+2. The model fills `quotationFieldsSchema` through AI SDK structured output (`generateText` + `Output.object`, temperature 0), with a system prompt that forbids filling unstated fields and requires verbatim `source` quotes. Default model: `openai/gpt-6-luna-fast`, the agent's own. Optional `supplierName`/`channel` hints override what the model reads.
+3. `groundQuotation` (below) corrects the draft and records every change as an issue.
+4. The result is validated against `quotationSchema`, with `rawText` kept unchanged.
+- Result: `{ ok: true, quotation, issues }`, or `{ ok: false, stage, message, rawText, modelOutput?, validationIssues? }` with stage `empty_input`, `model_call`, `unparseable_output` or `schema_validation`. It never throws. Schema errors carry field paths and the model's raw reply.
+- eve tool `extract_quotation` (text, optional supplierName, channel) returns the same result, so failures reach the agent and the user.
+
+**Grounding checks** (`agent/lib/quote/grounding.ts`, no LLM). For every fact that is not `unknown`:
+- No `source` → unknown (`MISSING_SOURCE`).
+- `source` not in the raw text (after lower-casing and unifying quotes, dashes and spaces) → unknown (`SOURCE_NOT_IN_TEXT`).
+- A number in the value not written in the source → unknown (`NUMBER_NOT_IN_SOURCE`). One exception: an exclusive GST rate not in the source is dropped and "GST extra" is kept (Pinnacle's "+ GST").
+- Hedge words in the same sentence/line as the source make `confirmed` → `estimated` (`HEDGED_WORDING`): approx, about, around, roughly, lagbhag, ~, at actuals, tentative (approximate); all incl. (interpretation, GST and freight only, so Om's ₹6,500 stays confirmed); depends, subject to (interpretation).
+- Ambiguities: the model's are kept if their wording is in the text, otherwise dropped (`AMBIGUITY_NOT_IN_TEXT`). Every hedged sentence the model missed is added with a stock question.
+- A supplier name not in the text (and not given as a hint) is reported (`SUPPLIER_NAME_NOT_IN_TEXT`).
+
+**Schema changes**
+- Estimated facts now need `basis`: `approximate` (rough figure) or `interpretation` (wording read one way). The calculator treats both as estimated.
+- `quotationFieldsSchema` (what the model fills) plus `quotationSchema` = fields + `rawText`. New `ambiguities` list: field, exact wording, question.
+- Fixture sources for Arya and Pinnacle now match the plain-text versions word for word.
+
+**Fixtures**: `challenge-quote-texts.ts`. Kaveri, Om and Sharma use the brief's words. Nilgiri, Arya and Pinnacle are described rather than quoted in the brief, so their texts restate only the brief's facts (Nilgiri's P.S. is verbatim). Om's photo and Sharma's voice note are given as text (no OCR or transcription). Pinnacle's unanswered question is Meena's message, not part of the quote, so extraction can't see it.
+
+**Tests** (`tests/extraction.test.ts`, 25, scripted model via `MockLanguageModelV4`):
+- All six suppliers: a faithful model reply keeps the raw text and gives exactly the fixture's landed-cost lines and totals.
+- Hedged wording becomes ambiguities without help from the model: Om "all incl." and "depends on stock", Nilgiri "at actuals, approx", Arya "about 0.32 kg". Kaveri has none.
+- Model mistakes caught: "all incl." as confirmed GST; "depends on stock" turned into 7 days; delivery with no source; "₹900" cited without its "approx"; "0.32 kg" without its "about"; 18% assumed on "+ GST"; invented free delivery; 3-ply claimed for Sharma; an ambiguity quoting words not in the text; a made-up supplier name.
+- Failures: empty text (model not called), non-JSON reply, schema-breaking JSON (paths reported), model error, and the prompt carries the raw text and hints.
+- `tests/extraction.live.test.ts`: 6 real-model tests asserting what matters per supplier (Om GST, freight and delivery not confirmed; no GST rate for Pinnacle; Sharma ply not confirmed, and so on). Skipped: no key.
+
+**Findings**
+- Sharma: the Phase 1 fixture read ₹12 as 3-ply (`estimated`). Under the grounding rule there is no "3" in his words, so extraction makes ply `unknown` and keeps the wording as an ambiguity. The fixture is unchanged (the landed cost is the same); decide whether to align it.
+
+**Known limits**
+- Real-model extraction quality is unmeasured until the live tests run.
+- The checks test words and numbers, not meaning: a model citing "+ GST" but marking GST inclusive, or calling dispatch "delivery", passes. The live tests target these.
+- Hedges are found per sentence/line: "about" in an unrelated part of the same sentence downgrades a fact; a hedge in a different sentence is missed. Conditionals like "agar" (if) are not detected; Sharma's spec question depends on the model listing it.
+- Word numbers: only one–ten, fifteen, twenty, thirty, hundred, thousand.
+- `ambiguities` are not yet part of the calculator's `unresolved` questions.
+
+### Phase 3: Extraction reliability and supplier comparison (2026-12-12)
+
+**Fixture corrections** (each now passes validation against its text unchanged, enforced by `tests/fixtures.test.ts`):
+- Sharma ply: `estimated 3` → `unknown`. His ₹12 rate names no spec; only the ₹19 option names 5-ply.
+- Sharma price: `confirmed` → `estimated/interpretation`. "rate 12 rupaye hai" does not say per piece.
+- Sharma other offer: `5-ply at ₹19/pc` → his words, `"agar 5-ply chahiye toh 19"`. "/pc" and "₹" were ours.
+- Pinnacle credit: `confirmed` → `estimated/interpretation`. "for registered businesses" is a condition Meena may not meet.
+- Effect on costs: Sharma's goods (₹6,000) and cash saving (₹120) are now estimated, not confirmed. No totals changed.
+
+**Validation rewrite** (`agent/lib/quote/validation/`, replaces `grounding.ts`). Runner order: conflicts (whole text) → per fact: provenance → spec → price → readings → certainty → notes (whole text). A rule that makes a fact unknown stops the rest for it.
+- provenance: cited words must exist and contain every number in the value. Optional numbers (GST rate, freight amount, payment percentages) that fail are dropped instead of discarding the fact.
+- spec: a ply must be written "<n> ply" (the 4 of "10x8x4" is not 4-ply); a size must look like L×W×H; neither may come from a conditional clause.
+- price: a price from a conditional clause ("agar … toh 19", "1000 lene pe …") is never the main price → unknown. A per-piece or per-kg reading needs the unit in the words, else it is downgraded to interpretation.
+- readings (one factory, three uses): GST included/extra, freight included/extra, dispatch/delivery. Text clearly says the other reading → corrected, and the old value is kept in the issue. Text says both → unknown. Text says neither → confirmed becomes interpretation. Amounts and rates are never invented when correcting (only a "%" figure from the same clause is used).
+- certainty: approximate wording in the sentence → approximate; vague wording ("depends", "dekh lenge"; "all incl." only for GST and freight) → interpretation; a conditional clause → interpretation with the condition in the note.
+- conflicts: unconditional statements that cannot both hold (GST included and extra, freight included and extra, two per-box rates, two delivery times) → field unknown and a `conflicts` entry with both statements. Conditional alternatives and dispatch-vs-delivery times are not conflicts.
+- notes: the model's ambiguities and conflicts are kept only if their words are in the text. Hedged, vague or conditional sentences it missed are added, each with a kind (approximate / vague / conditional) and a question.
+- Lexicon: cue phrases are data. Words are matched in order within 3 tokens, so "GST: 18% extra" matches "gst extra" but "GST included and freight extra" does not read as "freight included" (an earlier unordered matcher did; caught by a test). Hinglish entries include GST alag / ke saath / sahit, bhada / kiraya / transport kharcha alag, bhej denge vs pahunch jayega, lagbhag, dekh lenge, stock pe, agar … toh, lene pe, sirf … ke liye, sab milake.
+
+**Schema**: `ambiguities[].kind`; `conflicts[]` (field, ≥2 verbatim statements, question); freight `extra` amount now optional ("transport alag" with no figure). Calculator: `FREIGHT_AMOUNT_UNKNOWN`; every flag names its `field`; GST no longer gets its own "confirm GST" question when it is only estimated because the goods are (Arya).
+
+**Prompt**: conditional offers go to otherOffers; no unit unless written; contradictions go to conflicts, not a choice; more Hinglish glossary.
+
+**Questions** (`clarify.ts`): conflicts first, then ambiguities quoted back in the supplier's words, then calculator flags. A generic flag question is dropped when the supplier's own wording already covers that field (e.g. Om's "all incl." replaces separate GST and freight questions). Sorted by field (price, GST, freight, MOQ, spec, delivery, payment, validity), and marked when the answer can change the cost.
+
+**Comparison** (`compare.ts`): groups `complete_confirmed` / `complete_estimated` / `incomplete` / `failed`, ordered by known cost per needed box within a group. Keeps confirmed, estimated and unknown amounts apart, lists blockers and terms, and states that it is not a recommendation and that incomplete totals are minimums. Adds a note when an incomplete supplier only looks cheaper.
+
+**Pipeline** (`analyse.ts`): `analyseQuotes(texts)` = extract → validate → cost → questions → compare; a failed extraction stays visible as a `failed` row. Buyer-side open questions (Pinnacle's "5 days?") come from context, not the quote. `analyseStructured(quotations)` backs the new `compare_suppliers` tool.
+
+**Tests**: 97 mocked/scripted, all passing:
+- fixtures 7
+- calculator 24
+- extraction mechanics 13
+- adversarial 29: wrong GST, freight and dispatch readings; conditional prices and specs; hidden hedges; borrowed or invented wording; invented conflicts; and seven contradiction / non-contradiction cases.
+- Hinglish 14
+- pipeline 10
+
+Live: 5 tests in `tests/live/` (six-quote pipeline plus four Hinglish/conflict texts), skipped, never run.
+
+**Demo** (`npm run demo`, scripted model), 500 boxes:
+
+| Supplier | Group | Confirmed | Estimated | Unknown |
+|---|---|---|---|---|
+| Om Cartons | complete, estimated | ₹6,500 | ₹0 (GST, freight "all incl.") | – |
+| Nilgiri Boxes | complete, estimated | ₹6,750 | ₹900 freight | – |
+| Arya Corrugators | complete, estimated | ₹0 | ₹7,929.60 | – |
+| Sharma Traders | incomplete | ₹0 | ₹6,000 | GST, freight |
+| Pinnacle Pack | incomplete | ₹7,500 | ₹0 | GST rate, freight |
+| Kaveri Packwell | incomplete (billed 1000) | ₹16,520 | ₹0 | freight |
+
+**Limitations**
+- No claim of semantic accuracy: every passing extraction test uses hand-written model replies. Real accuracy is unknown until the live tests run.
+- The rules read cue words, not meaning. Wording outside the lexicon is not recognised; a reading with no cue is only downgraded, not checked. Negation ("GST not included") is not handled.
+- Sentences are split on line breaks and ". " before a capital, clauses on commas, semicolons, but/lekin/magar. Run-on messages without punctuation give coarse context.
+- Conflict detection covers GST, freight, per-box rate and delivery days only. It does not cover MOQ, validity, payment terms, or a per-kg rate against a per-piece rate.
+- Unit conversions are rejected: "2 weeks" extracted as 14 days fails the number check and becomes unknown.
+- Some questions overlap (Sharma gets a generic "Is this rate for 3-ply?" and the model's "Is the ₹12 rate for 3-ply boxes?").
+- Questions are English only. Drafting messages in the buyer's language is later work.
+
+### Model switch: Vercel AI Gateway → Google Gemini API (2026-12-13)
+
+**Why.** The team decided to call Google AI Studio's Gemini API directly instead of routing through Vercel AI Gateway: one provider account and one key, no Gateway in between. The app had never made a live call through the Gateway, so no measured results are lost.
+
+**Model and provider.**
+- Model: `gemma-4-26b-a4b-it`.
+- Provider: Google Generative AI (Gemini API), via the official AI SDK provider `@ai-sdk/google`.
+- `agent/lib/model.ts` holds the single instance, `google("gemma-4-26b-a4b-it")`. `agent/agent.ts` passes it to eve as a model instance, so eve no longer routes through the Gateway. `extractQuotation` uses the same instance by default.
+- `agent.ts` sets `modelContextWindowTokens: 256_000`. eve has no Gateway metadata for a direct model and uses this figure to decide when to compact.
+- `reasoning: "high"` was removed (provider default). Gemma models don't take Gemini's thinking settings, and sending them risks a rejected request.
+- No other provider and no fallback model.
+
+**Dependencies.**
+- Added `@ai-sdk/google` 4.0.139. It uses the same `@ai-sdk/provider` 4.0.40 and `@ai-sdk/provider-utils` 5.0.92 as `ai` 7.1.5, so there is one copy of each.
+- Nothing removed: `@ai-sdk/gateway` is a dependency of `ai` itself and is no longer used by our code.
+
+**Environment variables.**
+- `AI_GATEWAY_API_KEY` → `GOOGLE_GENERATIVE_AI_API_KEY`, in `.env.example`, the live tests, the demo script and the docs.
+- The key is read by the provider at request time from the environment or `.env.local`, which is gitignored. It is never in code.
+
+**What changed in code.** `agent/lib/model.ts` (new), `agent/agent.ts`, the default model in `agent/lib/quote/extract.ts`, and the env var name in `scripts/demo-pipeline.ts`, `tests/live/extraction.live.test.ts` and `tests/extraction.test.ts` (an error-message string). Not changed: schema, calculator, validation rules, prompt, tools, architecture.
+
+**Compatibility check** (from the provider source and docs; not yet confirmed by a live call):
+- `@ai-sdk/google` does not list Gemma 4 among its known models, but it accepts any model ID. It treats unknown Gemma IDs like Gemma 3:
+  - The system prompt is sent as part of the first user message, because Gemma has no `systemInstruction`. Extraction's system prompt therefore arrives as user text; behaviour should be the same, but this is unverified.
+  - Function tools are declared supported. Gemma 4 has native function calling (Google's Gemma 4 docs). Whether the Gemini API exposes it for this model is unconfirmed until a live call.
+  - Structured output: the provider sends `responseMimeType: application/json` plus `responseJsonSchema`. Google's docs do not say that the Gemini API enforces a response schema for Gemma 4, and the provider marks this as "unknown" for Gemma.
+  - If the API rejects the schema or ignores it, extraction fails visibly (`model_call` or `unparseable_output`). It never fails silently. The Zod schema and the validation layer still check every reply.
+
+**Test results.**
+- Typecheck: clean.
+- `npm test` (mocked/scripted): 97/97 passed.
+- `npm run test:live`: 5 skipped. `GOOGLE_GENERATIVE_AI_API_KEY` is not configured, so no live Gemini API call has been made.
+- `eve info`: compile ready, 10 tools, 0 diagnostics.
+- `npm run demo` (scripted): unchanged, no validation changes for all six suppliers.
+- The extraction default model resolves to provider `google.generative-ai`, model `gemma-4-26b-a4b-it` (checked locally, no network).
+
+**Remaining limitations.**
+- Connectivity, structured output and tool calling with Gemma 4 on the Gemini API are all unverified until the key is set and `npm run test:live` runs.
+- Real-model extraction accuracy is still unmeasured.
+- Gemma's 26B A4B model is smaller than the previous default. Its accuracy on Hinglish and messy quotes is unknown.
+- Gemini API free-tier rate limits may throttle the six-quote live run.
+
+### Gemma 4 compatibility: flat extraction schema and rate limits (2026-12-13)
+
+**Actual Google API errors (live).**
+- Domain schema as response schema (reported by the team's live run, then reproduced with our flat schema on 2026-12-13): `400: The specified schema produces a constraint that has too many states for serving. Typical causes of this error are schemas with lots of text (for example, very long property or enum names), schemas with long array length limits (especially when nested), or schemas using complex value matchers (for example, integers or numbers with minimum/maximum bounds or strings with complex formats like date-time)`.
+- Six-supplier live run (team's run, before this change): free-tier input-tokens-per-minute quota exceeded (429).
+- During our run 1: `503: This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.` (retried once after 2 s, then succeeded); and `Cannot connect to API: Headers Timeout Error` (no response headers within the HTTP client's timeout; Nilgiri).
+
+**Why the original schema was incompatible.** Google compiles a response schema into a decoding constraint. The domain schema had nested discriminated unions (one per fact, each with three branches), numeric bounds (`positive`, `int`, `0..100`), optional keys, defaults and arrays of objects. In total that was 18 union branches and about 15.6 K characters of JSON Schema, which exceeded the limit Google serves for this model. The flat schema (no unions, no bounds, about 8.7 K characters, about 60 keys) was also rejected with the same 400. So for `gemma-4-26b-a4b-it`, constrained output is unusable with any schema of the size we need. We did not change the model.
+
+**New extraction architecture** (domain schema, calculator, validation rules and comparison unchanged):
+1. `model-schema.ts`: a flat, model-facing schema, separate from the domain schema. Each fact `<x>` has exactly four keys: `<x>` (value), `<x>_status` (`stated` | `approx` | `interpreted` | `missing`), `<x>_src` (verbatim words) and `<x>_note`. Detail keys (`gst_rate`, `days_min`, …) have no status of their own. Values are nullable numbers, short enums, plain strings, and two lists of small flat objects (`unclear`, `conflicts`). Missing is explicit (null / "missing" / ""), never 0. The prompt's key list is generated from this schema.
+2. `extract.ts`: JSON mode by default (`responseMimeType: application/json`, `structuredOutputs: false`, no schema sent). `outputMode: "schema"` remains available, for models that accept it.
+3. `prepareModelReply`: repairs format slips seen live, each reported as `MODEL_FORMAT_FIXED`.
+   - A one-element array is unwrapped.
+   - `"3"` becomes 3.
+   - Other text where a number belongs (`"3 ply"`) becomes null, never a guess.
+   - `""` becomes `[]` for lists.
+   - Malformed list items are dropped.
+   - An absent key, or one with a wrong type or enum value, is treated as not stated.
+   - Invented extra keys are dropped.
+   - A reply with more than half its keys absent or invalid is rejected (`schema_validation`).
+   - Then a local Zod check.
+4. `map-model-output.ts` builds the domain quotation:
+   - `stated` → confirmed; `approx` → estimated/approximate; `interpreted` → estimated/interpretation; `missing` → unknown, whatever value sits next to it.
+   - Faults are reported: a status without a value (`MODEL_VALUE_MISSING`), a value marked missing (`MODEL_VALUE_WITHOUT_STATUS`), a value breaking a domain rule (`MODEL_VALUE_OUT_OF_RANGE`), a lump sum without its quantity, and a size that isn't L×W×H.
+   - Every one of these gives unknown, never 0 or confirmed.
+5. Existing `validateQuotation` (grounding, readings, conditional offers, conflicts) runs unchanged, then the domain `quotationSchema` check. Raw text is kept.
+6. `retry.ts`: the AI SDK's own retries are off (`maxRetries: 0`).
+   - 429 per-minute: waits Google's delay (`Retry-After` header, RetryInfo `retryDelay`, or "retry in Ns"), otherwise exponential backoff (2, 4, 8 s). At most 4 attempts, and no single wait over 65 s.
+   - 429 daily quota (`PerDay` quota id): no retry, stage `quota_exhausted`, quota id in the message.
+   - 500/502/503/504 and retryable network failures: backoff.
+   - 400 (schema) and other errors: never retried.
+   - New failure stages `rate_limited` and `quota_exhausted`.
+7. Live tests are split into one smoke call, the six suppliers and four cases. Calls run strictly in order; `analyseQuotes` was already sequential. `test:live` runs files one at a time. Retries are logged and results saved to `tests/live/.results/`. `scripts/replay-live.ts` re-runs saved real replies through the local pipeline without calling the API.
+8. Issue codes added (`validation/types.ts`): MODEL_VALUE_MISSING, MODEL_VALUE_WITHOUT_STATUS, MODEL_VALUE_OUT_OF_RANGE, MODEL_FIELD_IGNORED, MODEL_FORMAT_FIXED. No validation rule was changed or relaxed.
+
+**Live runs, in order** (each one deliberate): smoke 3 requests; run 1, 6 requests + 1 retry after a 503; run 2, an unknown number before it was stopped (no output was saved).
+
+| # | What | Mode | Result |
+|---|---|---|---|
+| 1 | smoke (short Hinglish quote) | schema | 400 "too many states" in 0.9 s, not retried |
+| 2 | smoke | JSON | Reply received (~100 s). Failed local Zod: `"ply": "3"`, `"inclusions": ""`. The values themselves were right. |
+| 3 | smoke, after the numeric-string / empty-list fixes | JSON | **PASSED.** ₹13 per piece confirmed, GST extra ("GST alag se lagega"), 3-ply and 10×8×4 confirmed, "Agar 1000 lo toh 12" kept as other offer (not the main price), freight unknown, delivery 5 days. Issues: only the two format fixes. |
+| 4 | six suppliers (run 1) | JSON | **FAILED**, 405 s. 1 call hit 503 (retried, then succeeded). Nilgiri: headers timeout. The other five each returned an array-wrapped object, invented per-part keys (`size_l_status`, `weight_kg_status`), `"ply": "3 ply"`, `price_basis: "interpreted"` (Sharma) and an `unclear` kind `"missing"` (Pinnacle). All five failed the then-strict Zod check. No 429 occurred. |
+| 5 | six suppliers (run 2), after the fixes below | JSON | **INTERRUPTED** by the user before finishing. It saves only at the end, so no output and no result. Its orphaned test process was found afterwards and stopped. |
+
+After run 1, without calling the API again:
+- Diagnosed from the saved replies.
+- Renamed keys so each value key equals its status prefix (`weight_kg` → `weight`, `size_l/w/h` → `size` "LxWxH", `delivery_kind` → `delivery`, `validity_days` → `validity`). Gemma had copied the `_status` suffix onto every mismatched value key.
+- Moved the key list into the prompt.
+- Made absent/invalid keys per-field "not stated" instead of a whole-quote failure.
+- Added network timeouts to the retried errors.
+- Replaying run 1 through the current code (`scripts/replay-live.ts`) now gives five quotations instead of five failures. Because run 1 used the old key names, ply, size, weight, delivery and validity come out unknown in that replay: lost safely, not guessed.
+  - Kaveri: ₹14/pc confirmed, MOQ 1000 confirmed, GST extra 18%.
+  - Arya: ₹42/kg confirmed; payment 50% advance.
+  - Om: ₹6,500 lump sum for 500; GST and freight interpreted, not confirmed.
+  - Sharma: price unknown (Gemma wrote "interpreted" as the basis); the 5-ply offer is kept apart.
+  - Pinnacle: ₹15/pc; GST extra (estimated); credit conditional.
+
+**Tests** (mocked/scripted, no API): 146 passed in 7 files.
+- fixtures 7
+- landed-cost 24
+- extraction 14
+- adversarial 29
+- hinglish 14
+- pipeline 10
+- model-extraction 48. These cover:
+  - flat-schema shape;
+  - fixture round trip for all six;
+  - missing values;
+  - invented numbers;
+  - GST included vs extra;
+  - Hinglish conditional price;
+  - contradictions;
+  - invalid JSON, schema failures and format slips seen live;
+  - output modes;
+  - retries (per-minute wait, Retry-After, 503 backoff, daily quota, over-limit wait, 400 not retried, timeout).
+
+Typecheck clean. Scripted demo unchanged (no validation changes for all six).
+
+**Verified live vs only mocked.**
+- Verified live:
+  - API key and connectivity to Gemini with `gemma-4-26b-a4b-it` via `@ai-sdk/google`.
+  - Constrained output (`responseJsonSchema`) is rejected for this model.
+  - JSON mode returns usable JSON.
+  - One short Hinglish quote extracted correctly end to end through mapping and validation (the smoke run used the earlier key names; see limitations).
+  - The 503 retry path worked once.
+- Only mocked: everything in the "Tests" list above, including the 429 handling (no 429 was seen in our runs), the current key names and prompt, and all six challenge quotes.
+- Not verified at all: real-model extraction of the six challenge quotes, real-model handling of conflicts, and tool calling in a live eve conversation.
+
+**Remaining limitations.**
+- The current key layout and prompt have never been sent to the real model. The one live success used the earlier names.
+- Calls take ~100 s each. The cause is unknown (load, or model reasoning time). A call can hit the HTTP client's headers timeout, which is now retried but costs another long call.
+- Gemma 4 does not follow the requested JSON shape reliably. Fields it garbles become unknown, which is safe but loses information. A whole quote is lost only if over half its keys are unusable.
+- No 429 was observed in our runs, so the per-minute and daily quota handling is tested only against scripted Google error bodies, shaped like Google's documented format.
+

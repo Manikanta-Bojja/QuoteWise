@@ -1,34 +1,60 @@
-# quotewise
+# QuoteWise
 
-This is an [eve](https://eve.dev) agent bootstrapped with [`eve init`](https://eve.dev/docs/reference/cli#eve-init).
+An [eve](https://eve.dev) agent that turns a pile of messy supplier quotes into a buying decision a small business owner can trust. Built for the "Quote Chaos Agent" hackathon problem.
 
-## Getting started
+> Status: in progress. See [BUILD_LOG.md](BUILD_LOG.md).
 
-First, run the development server:
+## What works so far
+
+Pipeline: supplier text → extraction (model) → validation → landed cost → questions → comparison. Only extraction uses a model; everything after it is deterministic code.
+
+- `extract_quotation` tool: plain-text quote → structured quotation. Unstated fields stay unknown. Approximate or interpreted wording is marked estimated. Conditional offers are kept apart from the main quote. Contradictions are kept as conflicts, not resolved. Rules (English + Hinglish) check the model's answer against the supplier's words and correct or reject what the words don't support.
+- `calculate_landed_cost` tool: landed cost for the quantity needed (goods, GST, freight), split into confirmed, estimated and unknown, with MOQ, spec, delivery, payment and validity flags.
+- `compare_suppliers` tool: per-supplier costs and clarification questions, and a comparison grouped by how complete each cost is. It is not a recommendation.
+
+Not yet: a passing live run on all six quotes, agent instructions, recommendations, follow-up messages, PDF/photo/voice input.
+
+## Model
+
+One model for agent conversations and quotation extraction: `gemma-4-26b-a4b-it` on Google's Gemini API, called directly with `@ai-sdk/google` (configured in `agent/lib/model.ts`). Get a key at Google AI Studio (aistudio.google.com).
+
+How extraction talks to the model:
+1. The model fills a small **flat** JSON object (`agent/lib/quote/model-schema.ts`), not our nested domain schema. Google rejects any JSON schema for this model's constrained output, so we use JSON mode: no schema is sent, the key list is in the prompt, and the reply is checked locally with Zod.
+2. Format slips are repaired, and each repair is reported. A key that is absent or invalid becomes "not stated"; it is never guessed.
+3. The flat answer is mapped into the domain quotation (`map-model-output.ts`). The existing grounding and validation rules then check every value against the supplier's words.
+4. Google rate limits are retried with Google's own retry delay and a bounded backoff. A daily quota is reported, not retried. Schema errors (400) are never retried.
+
+## Run
+
+Requires Node 24+.
 
 ```bash
-eve dev
+npm install
+cp .env.example .env.local   # then set GOOGLE_GENERATIVE_AI_API_KEY (Google AI Studio key)
+npm run dev                  # opens the eve REPL
+npm run typecheck
+npm test                     # mocked/scripted tests only; no key needed, no API calls
+npm run test:live:smoke      # LIVE: ONE real API call (short Hinglish quote). Run this first.
+npm run test:live:six        # LIVE: the six challenge quotes, one call each, in order
+npm run test:live:cases      # LIVE: four Hinglish/contradiction cases, one call each
+npm run test:live            # LIVE: all of the above, one file at a time (11 calls)
+npx tsx scripts/replay-live.ts tests/live/.results/six-suppliers.json   # re-check saved replies, no API calls
+npm run demo                 # whole pipeline on the six challenge quotes, SCRIPTED model
+npm run demo -- --live       # the same with the real model
 ```
 
-The development TUI opens an interactive session where you can send messages to your agent.
+Scripted tests and the scripted demo replace the model with hand-written replies. They show the code around the model works. They say nothing about how accurately a real model extracts quotes.
 
-Start by editing `agent/instructions.md` to define the agent's identity, purpose, tone, and response guidelines. Configure its model and runtime behavior in `agent/agent.ts`.
+Live tests need `GOOGLE_GENERATIVE_AI_API_KEY`, spend free-tier quota, and take one to two minutes per call. Each run saves its output under `tests/live/.results/` (gitignored), so you can inspect or replay it without calling the API again. Set `QUOTEWISE_OUTPUT_MODE=schema` to try constrained output on purpose; Gemma 4 rejects it.
 
-Add capabilities under `agent/`, including tools, connections, channels, skills, subagents, and schedules. eve reloads your changes as you work.
+## Environment variables
 
-## Learn more
+- `GOOGLE_GENERATIVE_AI_API_KEY`: Google AI Studio API key for the Gemini API. Used by the eve agent and by `extract_quotation`. Keep it in `.env.local` (gitignored), never in code.
 
-To learn more about eve, explore these resources:
+## Known limitations
 
-- [eve documentation](https://eve.dev/docs) — learn about eve's features and authoring APIs.
-- [eve on GitHub](https://github.com/vercel/eve) — view the source and contribute.
-
-## Deploy on Vercel
-
-Deploy your agent to [Vercel](https://vercel.com) from the project root:
-
-```bash
-eve deploy
-```
-
-`eve deploy` links a Vercel project if needed and deploys the agent to production. See the [eve deployment documentation](https://eve.dev/docs/guides/deployment/vercel) for authentication, environment variables, and deployment options.
+- Live status: connectivity and one short Hinglish extraction are verified. The six challenge quotes have not yet passed live (first run failed on JSON format, since fixed locally; second run interrupted). Tool calling in a live conversation is unverified. Extraction accuracy is not measured.
+- Gemma 4 rejects constrained JSON output ("too many states for serving"), so JSON mode with local checks is used. It does not always follow the requested shape; garbled fields become unknown.
+- Live calls take about 100 s each.
+- Validation recognises the phrases in `agent/lib/quote/validation/lexicon.ts`. Other wording is not recognised, and negation ("GST not included") is not handled.
+- Conflict detection covers GST, freight, per-box rate and delivery time.
