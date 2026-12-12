@@ -4,10 +4,11 @@
  */
 import { describe, expect, it } from "vitest";
 import { extractQuotation } from "../../agent/lib/quote/extract";
-import { live, outputMode, retry, save } from "./live-setup";
+import { live, outputMode, rawRecorder, retry, save } from "./live-setup";
 
 const run = async (name: string, text: string) => {
-  const r = await extractQuotation(text, { supplierName: "Test Supplier", outputMode, retry });
+  const raw = rawRecorder(`case-${name}`);
+  const r = await extractQuotation(text, { supplierName: "Test Supplier", outputMode, retry, onModelResponse: raw.record });
   save(`case-${name}`, r);
   if (!r.ok) throw new Error(`${r.stage}: ${r.message}`);
   return r.quotation;

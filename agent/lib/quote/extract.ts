@@ -16,7 +16,7 @@
  * Failures never throw: they come back as `{ ok: false, stage, ... }` with the model's raw
  * output and the issues, so a person (or the agent) can see what went wrong.
  */
-import { generateText, type LanguageModel, NoObjectGeneratedError, Output } from "ai";
+import { APICallError, generateText, type LanguageModel, NoObjectGeneratedError, Output, RetryError } from "ai";
 import type { z } from "zod";
 import { quotewiseModel } from "../model";
 import { mapModelOutput } from "./map-model-output";
@@ -41,6 +41,17 @@ export const DEFAULT_OUTPUT_MODE: OutputMode = "json";
 
 type Channel = Quotation["supplier"]["channel"];
 
+/** What one API attempt returned, before any parsing, mapping or validation. */
+export interface ModelResponseRecord {
+  /** 1 for the first attempt, 2 for a retry, … */
+  attempt: number;
+  at: string;
+  /** The model's raw text, when a response arrived (also when it is not valid JSON). */
+  text?: string;
+  /** Present when the attempt failed. */
+  error?: { message: string; statusCode?: number; body?: string };
+}
+
 export interface ExtractOptions {
   /** Defaults to the agent's model. Tests pass a mock. */
   model?: LanguageModel;
@@ -49,6 +60,11 @@ export interface ExtractOptions {
   channel?: Channel;
   outputMode?: OutputMode;
   retry?: RetryPolicy;
+  /**
+   * Called synchronously after every API attempt, before the reply is parsed, so the raw
+   * response can be persisted even if parsing, mapping or validation later fails.
+   */
+  onModelResponse?: (record: ModelResponseRecord) => void;
   abortSignal?: AbortSignal;
 }
 
@@ -118,9 +134,11 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
   let reply: unknown;
   try {
     const call = { model: options.model ?? DEFAULT_EXTRACTION_MODEL, system: EXTRACTION_SYSTEM_PROMPT, prompt, temperature: 0, abortSignal: options.abortSignal };
-    const result = await withRetry<{ output: unknown }>(
-      () =>
-        mode === "schema"
+    let attempt = 0;
+    const result = await withRetry<{ output: unknown }>(async () => {
+      attempt++;
+      try {
+        const r = await (mode === "schema"
           ? generateText({
               ...call,
               output: Output.object({ schema: modelQuoteSchema }),
@@ -132,9 +150,14 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
               output: Output.json(),
               providerOptions: { google: { structuredOutputs: false } },
               maxRetries: 0,
-            }),
-      options.retry,
-    );
+            }));
+        options.onModelResponse?.({ attempt, at: new Date().toISOString(), text: r.text });
+        return r;
+      } catch (error) {
+        options.onModelResponse?.({ attempt, at: new Date().toISOString(), ...responseOf(error) });
+        throw error;
+      }
+    }, options.retry);
     reply = result.output;
   } catch (error) {
     return describeFailure(error, rawText);
@@ -219,6 +242,13 @@ function describeFailure(error: unknown, rawText: string): ExtractionResult {
     };
   }
   return { ok: false, stage: "model_call", message: `Model call failed: ${errorMessage(error)}`, rawText };
+}
+
+function responseOf(error: unknown): Pick<ModelResponseRecord, "text" | "error"> {
+  const e = RetryError.isInstance(error) ? error.lastError : error;
+  if (NoObjectGeneratedError.isInstance(e)) return { text: e.text, error: { message: errorMessage(e) } };
+  if (APICallError.isInstance(e)) return { error: { message: e.message, statusCode: e.statusCode, body: e.responseBody } };
+  return { error: { message: errorMessage(e) } };
 }
 
 function toIssues(error: z.ZodError): SchemaIssue[] {

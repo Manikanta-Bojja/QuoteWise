@@ -11,7 +11,7 @@ import { analyseQuotes } from "../../agent/lib/quote/analyse";
 import type { Quotation } from "../../agent/lib/quote/schema";
 import { challengeQuoteTexts } from "../fixtures/challenge-quote-texts";
 import { meenaRequirement } from "../fixtures/challenge-quotes";
-import { live, outputMode, retry, save } from "./live-setup";
+import { live, outputMode, rawRecorder, retry, save } from "./live-setup";
 
 const notConfirmed = (f: { status: string }) => expect(f.status).not.toBe("confirmed");
 
@@ -53,10 +53,12 @@ const checks: Record<string, (q: Quotation) => void> = {
 
 describe.skipIf(!live)("LIVE: six challenge quotes through the whole pipeline", () => {
   it("extracts, costs, questions and compares all six", { timeout: 900_000 }, async () => {
+    const raw = rawRecorder("six-suppliers");
     const analysis = await analyseQuotes(
       challengeQuoteTexts.map((t) => ({ text: t.text, supplierName: t.supplierName, channel: t.channel })),
       meenaRequirement,
-      { outputMode, retry },
+      // Each raw response is on disk as soon as it arrives, so an interrupted run keeps it.
+      { outputMode, retry, onModelResponse: (input, _i, r) => raw.record({ ...r, label: input.supplierName }) },
     );
     save("six-suppliers", analysis);
 

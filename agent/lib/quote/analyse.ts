@@ -6,7 +6,7 @@
 import type { LanguageModel } from "ai";
 import { type ClarificationQuestion, clarificationQuestions } from "./clarify";
 import { type Comparison, type ComparisonEntry, compareSuppliers } from "./compare";
-import { type ExtractionResult, extractQuotation, type OutputMode } from "./extract";
+import { type ExtractionResult, extractQuotation, type ModelResponseRecord, type OutputMode } from "./extract";
 import { calculateLandedCost, type LandedCostResult } from "./landed-cost";
 import type { Quotation, Requirement } from "./schema";
 import type { RetryPolicy } from "./retry";
@@ -41,6 +41,8 @@ export interface AnalyseOptions {
   modelFor?: (input: QuoteInput, index: number) => LanguageModel | undefined;
   outputMode?: OutputMode;
   retry?: RetryPolicy;
+  /** Raw response of every API attempt, as soon as it arrives (see `ExtractOptions`). */
+  onModelResponse?: (input: QuoteInput, index: number, record: ModelResponseRecord) => void;
   abortSignal?: AbortSignal;
 }
 
@@ -60,6 +62,7 @@ export async function analyseQuotes(inputs: QuoteInput[], requirement: Requireme
       channel: input.channel,
       outputMode: options.outputMode,
       retry: options.retry,
+      onModelResponse: options.onModelResponse && ((r) => options.onModelResponse!(input, i, r)),
       abortSignal: options.abortSignal,
     });
     const supplier = input.supplierName ?? (result.ok ? result.quotation.supplier.name : `Quote ${i + 1}`);

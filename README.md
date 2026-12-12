@@ -34,7 +34,7 @@ cp .env.example .env.local   # then set GOOGLE_GENERATIVE_AI_API_KEY (Google AI 
 npm run dev                  # opens the eve REPL
 npm run typecheck
 npm test                     # mocked/scripted tests only; no key needed, no API calls
-npm run test:live:smoke      # LIVE: ONE real API call (short Hinglish quote). Run this first.
+npm run test:live:smoke      # LIVE: exactly ONE API request, no retry (short Hinglish quote). Run this first.
 npm run test:live:six        # LIVE: the six challenge quotes, one call each, in order
 npm run test:live:cases      # LIVE: four Hinglish/contradiction cases, one call each
 npm run test:live            # LIVE: all of the above, one file at a time (11 calls)
@@ -45,7 +45,7 @@ npm run demo -- --live       # the same with the real model
 
 Scripted tests and the scripted demo replace the model with hand-written replies. They show the code around the model works. They say nothing about how accurately a real model extracts quotes.
 
-Live tests need `GOOGLE_GENERATIVE_AI_API_KEY`, spend free-tier quota, and take one to two minutes per call. Each run saves its output under `tests/live/.results/` (gitignored), so you can inspect or replay it without calling the API again. Set `QUOTEWISE_OUTPUT_MODE=schema` to try constrained output on purpose; Gemma 4 rejects it.
+Live tests need `GOOGLE_GENERATIVE_AI_API_KEY`, spend free-tier quota, and take one to two minutes per call. Every raw model response is written to `tests/live/.results/<name>-<time>.raw.jsonl` the moment it arrives, before parsing, and each run's result is saved there too (gitignored). You can inspect or replay them without calling the API again. `tests/smoke-guard.test.ts` (part of `npm test`, network stubbed) proves the smoke command makes exactly one request. Set `QUOTEWISE_OUTPUT_MODE=schema` to try constrained output on purpose; Gemma 4 rejects it.
 
 ## Environment variables
 
@@ -53,7 +53,7 @@ Live tests need `GOOGLE_GENERATIVE_AI_API_KEY`, spend free-tier quota, and take 
 
 ## Known limitations
 
-- Live status: connectivity and one short Hinglish extraction are verified. The six challenge quotes have not yet passed live (first run failed on JSON format, since fixed locally; second run interrupted). Tool calling in a live conversation is unverified. Extraction accuracy is not measured.
+- Live status: connectivity and one short Hinglish extraction are verified, with the model's earlier key names; the current key names (`weight`, `size`, `delivery`, `validity`) have not been sent to the real model yet. The six challenge quotes have not yet passed live (first run failed on JSON format, since fixed locally; second run interrupted). Tool calling in a live conversation is unverified. Extraction accuracy is not measured.
 - Gemma 4 rejects constrained JSON output ("too many states for serving"), so JSON mode with local checks is used. It does not always follow the requested shape; garbled fields become unknown.
 - Live calls take about 100 s each.
 - Validation recognises the phrases in `agent/lib/quote/validation/lexicon.ts`. Other wording is not recognised, and negation ("GST not included") is not handled.

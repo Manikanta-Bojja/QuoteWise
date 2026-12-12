@@ -85,7 +85,9 @@ chaos_agent/
     pipeline.test.ts                  questions + comparison end to end (scripted)
     model-extraction.test.ts          flat schema, mapping, format fixes, retries (scripted)
     live/live-setup.ts                key loading, retry logging, saving results
-    live/smoke.live.test.ts           LIVE: one short Hinglish quote (1 call)
+    live/smoke.live.test.ts           LIVE: one short Hinglish quote (exactly 1 request, no retry)
+    live/smoke-run.ts                 the smoke procedure + checks, shared with smoke-guard
+    smoke-guard.test.ts               smoke procedure with fetch stubbed: 1 request, raw saved (no network)
     live/six-suppliers.live.test.ts   LIVE: the six challenge quotes (6 calls, in order)
     live/cases.live.test.ts           LIVE: four Hinglish/contradiction cases (4 calls)
     live/.results/                    saved live outputs (gitignored)
@@ -96,7 +98,7 @@ chaos_agent/
   package.json, tsconfig.json, .gitignore, .vercelignore
 ```
 
-Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. The scaffold created a git repo with one commit ("Initial commit from eve"); our changes are uncommitted.
+Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `quotewise-gemma-extraction`, checkpoint commit `16fc2d3` (all work up to the interrupted run 2). The smoke-safety changes after it are uncommitted.
 
 ## Setup commands
 
@@ -105,7 +107,7 @@ npm install
 cp .env.example .env.local                        # then set GOOGLE_GENERATIVE_AI_API_KEY
 npm run typecheck
 npm test                                          # mocked/scripted tests only
-npm run test:live:smoke                           # LIVE: one call; run first (needs GOOGLE_GENERATIVE_AI_API_KEY)
+npm run test:live:smoke                           # LIVE: exactly one request, no retry; run first (needs GOOGLE_GENERATIVE_AI_API_KEY)
 npm run test:live:six                             # LIVE: six suppliers, one call each, in order
 npm run test:live:cases                           # LIVE: four Hinglish/contradiction cases
 npm run test:live                                 # LIVE: all three files, one at a time (11 calls)
@@ -127,15 +129,16 @@ npx eve info                                      # resolved app info
 - Phase 1: quotation schema, landed-cost calculator, `calculate_landed_cost` tool, six fixtures. `npm test`: 21/21 pass. Typecheck clean. `eve info`: 8 tools (7 built-in + ours), 0 diagnostics.
 - Not verified: the model calling `calculate_landed_cost` in a live conversation (no model credentials).
 - Phase 2: plain-text extraction (`extract_quotation` tool), grounding checks, raw-text fixtures. `npm test`: 46 passed, 6 skipped (live). Typecheck clean. `eve info`: 9 tools, 0 diagnostics.
-- Not verified: extraction by a real model. The six live tests are written but have never run (no `AI_GATEWAY_API_KEY`).
+- Not verified (at Phase 2; superseded below): extraction by a real model. The six live tests are written but have never run (no `AI_GATEWAY_API_KEY`).
 - Phase 3: modular semantic validation, conflicts, Hinglish cues, clarification questions, supplier comparison, `compare_suppliers` tool, demo script. `npm test`: 97 passed (6 files). `npm run test:live`: 5 skipped (no key). Typecheck clean. `eve info`: 10 tools, 0 diagnostics. `npm run demo` runs end to end in scripted mode.
-- Still not verified: any real-model extraction, and any live agent conversation.
+- Still not verified (at Phase 3; superseded below): any real-model extraction, and any live agent conversation.
 - Model switch: agent and extraction now use `gemma-4-26b-a4b-it` via `@ai-sdk/google`. Typecheck clean; `npm test` 97/97 (mocked); `eve info` compile ready, 10 tools, 0 diagnostics. No live Gemini call made yet (no `GOOGLE_GENERATIVE_AI_API_KEY` configured).
 - Gemma 4 compatibility: flat model schema + JSON mode + strict mapping + rate-limit retries. `npm test` 146/146 (mocked). Typecheck clean. Live: connectivity and one short Hinglish extraction verified (smoke test passed). The six-supplier live run has NOT passed (run 1 failed on format; run 2 interrupted). See the log entry below.
+- Smoke safety (no API calls made): the smoke test is single-attempt, persists the raw response before parsing, and checks the new key names. Proven against a stubbed `fetch`: one request whether Google answers 200, 429, 503, 400 or the network fails. `npm test` 158/158 (8 files). Typecheck clean.
 
 ## Pending work and next steps
 
-1. Re-run `npm run test:live:smoke`, then `npm run test:live:six` once, with the current key names (never tried live). Check results with `scripts/replay-live.ts` before calling again. Look into the ~100 s per call. Record real accuracy here.
+1. Run `npm run test:live:smoke` (one request), and only if it passes, `npm run test:live:six` once, with the current key names (never tried live). Raw responses land in `tests/live/.results/*.raw.jsonl` as they arrive. Check results with `scripts/replay-live.ts` before calling again. Look into the ~100 s per call. Record real accuracy here.
 2. Write real agent instructions (Meena persona, Hinglish tone, never send without approval, when to recommend vs list options, always use the tools) and confirm a REPL conversation using `extract_quotation` → `compare_suppliers`.
 3. Recommendation with reasons on top of the comparison (deadline, MOQ surplus, unknowns), clearly separate from the facts.
 4. Follow-up message drafts per supplier from `questions`, with human-in-the-loop approval before anything is sent.
@@ -430,4 +433,18 @@ Typecheck clean. Scripted demo unchanged (no validation changes for all six).
 - Calls take ~100 s each. The cause is unknown (load, or model reasoning time). A call can hit the HTTP client's headers timeout, which is now retried but costs another long call.
 - Gemma 4 does not follow the requested JSON shape reliably. Fields it garbles become unknown, which is safe but loses information. A whole quote is lost only if over half its keys are unusable.
 - No 429 was observed in our runs, so the per-minute and daily quota handling is tested only against scripted Google error bodies, shaped like Google's documented format.
+
+### Smoke-test safety before the next live call (2026-12-13; no API calls)
+
+- **Checkpoint.** Branch `quotewise-gemma-extraction`, commit `16fc2d3`: all work to date (50 files). `.env.local` and `tests/live/.results/` are excluded, and a scan for Google-key patterns found nothing.
+- **Exactly one request.** The smoke test passes `retry: { maxAttempts: 1 }`, and the AI SDK's own retries were already off (`maxRetries: 0`). There is no vitest config, so no test-level retries, and the file has one test. `tests/smoke-guard.test.ts` runs the same procedure (`tests/live/smoke-run.ts`) with the real provider, prompt, parsing, mapping and validation code, but with `globalThis.fetch` stubbed:
+  - It shows exactly one request for each of: a success, a 429 per-minute quota error, a 503, a 400 and a network failure.
+  - The request goes to the `gemma-4-26b-a4b-it` endpoint in JSON mode with no `responseJsonSchema`.
+  - A dummy key is set before import, so the real key is never loaded by mocked tests.
+- **Raw response persisted first.** `extractQuotation` has a new `onModelResponse` hook, called synchronously after every API attempt and before the reply is parsed:
+  - It records the raw text, including text that isn't JSON, or the error's status code and body.
+  - Live tests append each record to `tests/live/.results/<name>-<time>.raw.jsonl` immediately. The six-supplier test records each supplier as it arrives, so an interrupted run (like run 2) keeps what it got.
+  - Guard tests show the raw file exists when parsing fails and when the format check rejects the reply.
+- **New key names checked.** `checkSmoke` inspects the raw reply as well as the result. It requires the keys `weight`, `size`, `delivery` and `validity` with their `_status`/`_src`/`_note` keys, `size` as "10x8x4", `delivery` = "delivery", and `weight` and `validity` null. It flags the old keys (`weight_kg`, `size_l/w/h`, `delivery_kind`, `validity_days`) and a one-element-array wrapper. It also checks the extracted quotation (₹13 per piece, GST extra, 3-ply, 10×8×4, delivery 5 days, validity and freight unknown, the ₹12 offer kept apart). All problems are listed at once, so one call shows everything.
+- **Tests:** 158 mocked, all passing, in 8 files (the 146 before + 12 smoke-guard). Typecheck clean. No live call made.
 
