@@ -25,7 +25,7 @@ Judged on usefulness, judgement, fit of eve features, creativity, and README cla
 - Channel: default `eve` channel with `localDev()` auth (open on localhost only).
 - Runtime: Node >= 24 (scaffold said 26.x; relaxed to `>=24` because the local machine runs 24.14.1 and eve requires >=24).
 - Planned eve features (not built): tools for deterministic maths, a skill for procurement red flags, human-in-the-loop approval for outgoing messages, a schedule for follow-ups, evals to prove the comparison is right. We will only add what fits the problem.
-- No database, RAG, OCR, or frontend. Out of scope for this phase.
+- Initially no database, RAG, OCR, or frontend. A SQLite database has since been added (see the log). RAG, OCR and a frontend are still not built; RAG is not integrated in this branch.
 - Money maths lives in plain TypeScript under `agent/lib/` (eve's place for agent-only helpers), independent of the LLM. The eve tool is a thin wrapper, so the same code is unit-tested directly.
 - Tests: Vitest (resolves the project's bundler-style imports without extra config).
 - Extraction calls the model from code with the AI SDK (`generateText` + `Output.object`), the same pattern eve's docs use for voice-note transcription; it uses the agent's model and credentials. A deterministic validation layer sits after the model, so "never guess" is enforced by code, not only by the prompt.
@@ -150,7 +150,7 @@ Scripted and mocked checks replace the model or the network. They show that the 
 
 | What | Scripted / mocked | Live (real Gemma) |
 | --- | --- | --- |
-| Calculator, validation, questions, comparison | `npm test` 310/310 | n/a (no model involved) |
+| Calculator, validation, questions, comparison | `npm test` 316/316 | n/a (no model involved) |
 | Extraction with the flat schema, original key names | yes | **1 short Hinglish quote passed** (smoke run 1, 2026-12-12) |
 | Extraction with the current keys and the price model (`price_condition`, object `other_offers`) | yes | **not verified**: smoke 2 got a 503, smoke 3 got no answer in 300 s, the Sharma check got a 503. The unplanned live run of 2026-12-13 (see "Incident") had 2 replies parse (smoke, case `gst-alag`); not reviewed, so not counted |
 | Six challenge quotes | yes (faithful scripted replies) | **never passed**. Run 1: five replies, all rejected by the then-strict checks; Nilgiri had a headers timeout. Run 2: interrupted. Those five replies now pass locally as offline replays (`live-replies.test.ts`), which is not a new live run |
@@ -181,6 +181,13 @@ Scripted and mocked checks replace the model or the network. They show that the 
 - Price model (no API calls made): a price's amount and basis are now independent facts. An unknown basis is never treated as per piece and blocks costing with a question. Alternative offers are structured (words, condition, own price) and never costed. `npm test` 233/233 (10 files). Typecheck clean. The Sharma fixture's ground truth changed: ₹12 confirmed, basis unknown, so it is no longer costed.
 - Live Sharma check of the price model (2026-12-13): ONE request; Google answered 503 "high demand" after 0.9 s. Not retried. No model output, so the new prompt and flat schema are still **unverified live**.
 - Database persistence (2026-12-13; no API calls): SQLite through `node:sqlite`, a storage module kept apart from the calculator and the eve tools, and comparison rerun from stored quotations without a model. `npm test` 258/258 (12 files). Typecheck clean. `eve build` OK.
+- Hardening (2026-12-13; mocked only, no API calls):
+  - Unresolved messages are kept in the history.
+  - Contacts and addresses identify a supplier only when verified; an address needs the same name too.
+  - The buyer's GSTIN is told apart from the supplier's.
+  - Complete revised quotes that don't say whether they replace the earlier one are held for confirmation.
+  - Identical requirements are never matched to an existing procurement silently.
+  - Schema version 3. `npm test` 316/316. Typecheck clean. `eve build` OK. `demo:saved` OK.
 - Supplier identity and revised quotations (2026-12-13; mocked only, no API calls):
   - Suppliers are identified by GSTIN, then a verified phone or email, then a verified address with the name, then an explicit supplier or quotation id. A name alone never merges; an ambiguous identity asks the buyer.
   - Each supplier has one effective quotation per procurement (buying need). A revision updates it in place, changing only what it states; a failed revision never replaces it.
@@ -1268,4 +1275,64 @@ The extraction extension is the smallest one needed:
   - manual `store.update` calls (not supplier messages).
 - **Legacy back-fill:** a legacy row updated before version 2 is back-filled with its current data.
 - **In-flight sharing and the kept extraction** live in process memory.
+
+
+### Hardening: identity, history, GSTIN, complete revisions, procurement (2026-12-13; mocked only, no API calls)
+
+**Migration 3** (rebuilds tables; ids and rows copied unchanged):
+- `quotation_messages`: new actions `unresolved` (no quotation, no supplier unless certain) and `needs_confirmation`, and a new outcome `not_extracted`. New columns: `revision_json`, `evidence_json`, `resolution_json`, `resolves_message_id`. Still append-only.
+- `supplier_contacts.verified_by` (`channel` | `buyer` | `unconfirmed_input`). Only verified contacts are unique and matched on. Older contacts become `unconfirmed_input`.
+- `suppliers.address_verified_by`, and a new `buyer_gstins` table.
+
+**The six fixes:**
+1. **Unclear sender:** every message whose sender, GSTIN or procurement is unclear is stored as `unresolved`. The effective quotation is untouched. A message that was already read keeps its extraction, and the buyer's answer applies it without reading it again (`resolvesMessageId`). The in-memory pending cache was removed.
+2. **Address matching:** needs the same name plus a verified address on both sides. An address alone, or an unverified one, only produces an ambiguous result with candidates.
+3. **Contact verification:** phone, email and address are unverified unless `contactsConfirmedByBuyer` is set (tool), or `verifiedBy: "channel"` comes from trusted code. Unverified contacts are kept as notes and only ever make a match ambiguous.
+4. **Buyer vs supplier GSTIN:** GSTINs in the quote are labelled by nearby words ("our" / "your", "bill to", …). The buyer's GSTIN (on record, or `buyerGstin`) is never taken as the supplier's, and given as `supplierGstin` it is refused. An unlabelled GSTIN is used only if a saved supplier has it, or if the buyer's GSTIN is on record. Otherwise the result is `gstin_unclear` and the buyer is asked.
+5. **Complete revised quotes:** a quote with the price plus at least 3 other facts that does not say it replaces the old one, while the old one has terms it omits, becomes `needs_confirmation` (`omittedTerms`). The buyer answers with `revisionMode` `replace` or `merge`.
+6. **Procurement:** a requirement alone never picks an existing procurement. If one or more procurements have the same requirement, the result is `procurement_unclear` with candidates. An explicit `procurementId` or `quotationId` reuses one; `newProcurement` starts a separate order.
+
+**Duplicate protection** now considers only applied messages, and runs before the procurement question.
+
+**Tests:** 6 new tests (H1–H6) in `tests/supplier-identity.test.ts`. Existing tests were updated to pass `procurementId` for follow-ups, mark contacts as confirmed, and expect schema version 3.
+
+**Results:** `npm test` 316/316 (17 files). Typecheck clean. `eve build` succeeds. `demo:saved` makes 6 extraction requests and 0 for comparisons. The real database hash is unchanged.
+
+**Open:**
+- (Done in the documentation sync below.) `instructions.md` and the README did not describe the new inputs yet.
+- GSTIN labelling uses keyword heuristics.
+- Two concurrent first quotes with the same new requirement could create two procurements.
+
+### Documentation sync (2026-12-13; no code changes, no API calls)
+
+`agent/instructions.md`, `README.md` and this log were brought in line with the code. This was checked against the tool schemas in `agent/tools/extract_quotation.ts` and `agent/tools/compare_suppliers.ts`, and against `extract-once.ts`, `store/identity.ts`, `store/quotations.ts` and `quote/merge-update.ts`.
+
+**`agent/instructions.md`:**
+- How to use `supplierId` / `quotationId`.
+- `supplierGstin` vs `buyerGstin`.
+- `contactsConfirmedByBuyer`, only for details the buyer gave or confirmed; an address counts only with the name.
+- `newSupplier`.
+- Procurement selection: `procurementId`, `procurementCandidates`, `newProcurement`.
+- A table of every `needsClarification` reason, with the input that answers it.
+- `revisionMode`.
+- All actions, and duplicates.
+
+**`README.md`:**
+- Tool and database descriptions updated.
+- A new section, "Suppliers, orders and revisions", covering:
+  - identity evidence and its order;
+  - verified contacts, buyer vs supplier GSTIN;
+  - procurements;
+  - revisions and complete-quote confirmation;
+  - history and clarification;
+  - duplicate protection.
+- New known limitations.
+- RAG stated as not integrated.
+
+**This log:**
+- Corrected the outdated "no database" note.
+- Test count updated to 316/316.
+- Status entry for the hardening added.
+
+**Not changed:** application code and tests. Nothing was run except reading files: the documentation describes code that was last verified by `npm test` 316/316, typecheck, `eve build` and `demo:saved` in the hardening entry above.
 

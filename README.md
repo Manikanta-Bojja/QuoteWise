@@ -10,16 +10,101 @@ Pipeline: supplier text → extraction (model) → validation → saved to SQLit
 
 Prices: the figure and its basis (per piece, per kg, or a lump sum for a stated quantity) are separate facts, each with the supplier's words. A basis the words don't state stays unknown, is never assumed to be per piece, and the price is not costed until the supplier says. Conditional prices are costed only as estimates. Alternative offers keep their own condition and price and are never costed.
 
-- `extract_quotation` tool: plain-text quote → structured quotation, **saved to the database** (failed attempts too). Returns the quotation id, supplier, status, the quotation with its evidence and uncertainty, what is unknown, offers, corrections and questions (plus the landed cost when a requirement is given). Unstated fields stay unknown. Approximate or interpreted wording is marked estimated. Conditional offers are kept apart from the main quote. Contradictions are kept as conflicts, not resolved. Rules (English + Hinglish) check the model's answer against the supplier's words and correct or reject what the words don't support. The same quote is never extracted twice by accident: if it is being extracted, was handled in the same eve turn, or was extracted in the last 15 minutes, the tool returns the saved record with `duplicate: true` and its `originalQuotationId` (costs recalculated for the current requirement). Corrected text, or a retry the buyer asks for in a later message, is always extracted afresh.
-- Supplier identity: a supplier is matched by GSTIN, then a verified phone or email, then a verified address with the name, then an explicit `supplierId` / `quotationId`. A name alone never merges two suppliers: if it is unclear who sent a message, the tool asks (`needsClarification`) and saves nothing. Results carry `supplierId` and `procurementId` (one buying need).
-- Revised quotations: each supplier has one current (effective) quotation per procurement. A revision ("revised rate ₹15", "delivery now 7 days") updates it in place (`action: "updated"`, same id), changing only what it states and keeping every other fact with its original evidence; withdrawn or unclear terms become unknown; a failed revision (`not_applied`) leaves it unchanged. Every incoming message is kept in an append-only history (`quotation_messages`).
-- `calculate_landed_cost` tool: landed cost for the quantity needed (goods, GST, freight), split into confirmed, estimated and unknown, with MOQ, spec, delivery, payment and validity flags.
-- `compare_suppliers` tool: reads each supplier's current (effective) **saved** quotation, optionally for one procurement (or only the named suppliers) and recalculates per-supplier costs, clarification questions and a comparison grouped by how complete each cost is, for the requirement given. It never calls the model. It is not a recommendation.
-- Database (`agent/lib/store/`, SQLite through Node's built-in `node:sqlite`): stores each supplier's original text, the structured quotation (or the extraction failure), validation issues and timestamps. `agent/lib/saved-analysis.ts` extracts once and saves (`extractAndSave`), and reruns landed cost, questions and comparison from stored quotations with no model call (`analyseSaved`, `compareLatestSaved`). The `extract_quotation` and `compare_suppliers` tools use it; each tool call opens the database file and closes it again.
+- `extract_quotation` tool: one supplier message → a structured quotation, **saved to the database**, failed attempts included. Rules for English and Hinglish check the model's answer against the supplier's words, and correct or reject what the words don't support:
+  - facts the quote doesn't state stay unknown;
+  - approximate or interpreted wording is marked estimated;
+  - conditional offers are kept apart from the main quote;
+  - contradictions are kept as conflicts, not resolved.
 
-Agent instructions (`agent/instructions.md`): extract and save each new quote once, report saved or failed, compare saved quotes without re-extracting, ask for the quantity when missing, never invent details, label every cost confirmed, estimated or unknown, and explain why a supplier is suggested or excluded.
+  It returns `supplierId`, `procurementId`, `quotationId`, `messageId` and `action`, plus the quotation with its evidence, unknowns, offers, corrections and questions, and the landed cost when a requirement is known. See [Suppliers, orders and revisions](#suppliers-orders-and-revisions).
+- `calculate_landed_cost` tool: the landed cost for the quantity needed (goods, GST, freight), split into confirmed, estimated and unknown, with MOQ, spec, delivery, payment and validity flags.
+- `compare_suppliers` tool: compares each supplier's current (effective) **saved** quotation with every revision applied, recalculated for the requirement. Optional inputs:
+  - `procurementId`: one buying need only; its requirement is used when none is given;
+  - `supplierIds`, or `suppliers` by name (a name can match several suppliers; unmatched names come back in `notFound`).
 
-Not yet: a passing live run on all six quotes, a live conversation using the tools, follow-up messages, PDF/photo/voice input.
+  It recalculates costs, clarification questions and a comparison grouped by how complete each cost is. It never calls the model, and it is not a recommendation.
+- Database (`agent/lib/store/`, SQLite through Node's built-in `node:sqlite`; schema version 3, migrated automatically when opened):
+  - suppliers, with their verified and unverified contacts;
+  - procurements;
+  - quotations, with fact, offer and note projections;
+  - an append-only message history;
+  - the buyer's own GSTINs.
+
+  Each tool call opens the database file and closes it again.
+
+Agent instructions (`agent/instructions.md`):
+- extract each message once and report the `action`;
+- pass `supplierId` / `procurementId` on later messages;
+- ask the buyer whenever the tool returns `needsClarification`, then call again with the same text and the answer;
+- compare saved quotes without extracting them again;
+- never invent details, and label every cost confirmed, estimated or unknown.
+
+Not yet:
+- a passing live run on all six quotes;
+- a live conversation using the tools;
+- follow-up messages to suppliers;
+- PDF, photo or voice input;
+- **RAG**: no retrieval or embeddings in this branch.
+
+## Suppliers, orders and revisions
+
+**Supplier identity** (`agent/lib/store/identity.ts`). A name alone never identifies a supplier: two businesses can share one. The evidence, strongest first:
+1. **The supplier's GSTIN**, checked for format and check character.
+2. **A verified phone or email.**
+3. **A verified business address together with the same supplier name.** An address alone never identifies anyone.
+4. **An explicit reference**: a `supplierId` or `quotationId` from an earlier result, or `newSupplier: true` when the buyer confirms it is a different business.
+
+How the evidence is weighed:
+- A different GSTIN, or a different verified address, means a different supplier. A different phone number doesn't rule a supplier out.
+- Evidence pointing at two suppliers is a `conflict`.
+- A supplier with no GSTIN and no verified contact or address is `provisionalSupplier: true`.
+
+**Verified contacts.** A phone, email or address is verified only when:
+- the tool is called with `contactsConfirmedByBuyer: true`, meaning the buyer typed or confirmed the details; or
+- trusted code passes `verifiedBy: "channel"`, the platform's own sender details. Only `extractOnce` callers can do this; the tool cannot.
+
+Unverified details, such as a number read from the quote, are stored as `unconfirmed_input` notes. They are never matched on: at most they make the identity ambiguous, so the buyer is asked. Contacts saved before schema version 3 count as unverified.
+
+**Buyer vs supplier GSTIN.** The buyer's GSTIN is never taken as a supplier's. It is recognised in three ways: it is on record, it is passed in `buyerGstin` (which records it), or the quote labels it ("your GSTIN", "bill to", "consignee"…).
+- Given as `supplierGstin`, the buyer's GSTIN is refused (`invalid`).
+- A GSTIN in the quote is used as the supplier's when it is labelled as theirs ("our GSTIN"…). An unlabelled one is used only if a saved supplier already has it, or if the buyer's GSTIN is on record.
+- Otherwise the tool asks (`gstin_unclear`). Labels come from keywords within 40 characters before the GSTIN.
+
+**Procurements (buying needs).** Each supplier has one effective quotation per procurement.
+- An explicit `procurementId`, or a `quotationId`'s own procurement, selects one.
+- A `requirement` alone creates a procurement only when none has exactly that requirement. Otherwise the tool asks (`procurement_unclear`, with `procurementCandidates`), because the same requirement can be a different order.
+- `newProcurement: true` starts a separate order.
+
+**Revisions** (`agent/lib/quote/merge-update.ts`). A message from a supplier that already has an effective quotation in the procurement updates it in place (same id):
+- Only what the message states changes. Every other fact keeps its value, status and original evidence.
+- Terms the supplier withdraws or makes unclear become unknown, with the supplier's words in a note.
+- A new price never borrows the old price's unit.
+- A message that says it replaces the earlier quote replaces it (`replaced`).
+- A **complete** new quote that doesn't say so is held as `needs_confirmation`. "Complete" means the price plus at least 3 other facts. It is held when the old quote has terms the new one leaves out (`omittedTerms`). The buyer answers `revisionMode: "replace"` or `"merge"`.
+- A revision that cannot be read is `not_applied`, and the quotation stays as it was.
+
+**History and clarification.** Every incoming message is appended to `quotation_messages`, which can't be updated or deleted. Each entry has:
+- the text, channel and time it arrived;
+- the evidence given with it;
+- its own extraction or failure, and its revision signals;
+- the action and what changed;
+- the eve session, turn and call ids.
+
+A message the tool cannot apply yet is stored as `unresolved`, with no supplier unless it is certain and no quotation. That happens when the sender, GSTIN or procurement is unclear, or the evidence is invalid. The tool returns `needsClarification` with the `reason`, `message`, candidates and `messageId`. When it is called again with the same text and the buyer's answer:
+- a message that was already read is applied from its stored extraction, with no second model call;
+- the new entry points to the pending one (`resolvesMessageId`);
+- asking the same question again in the same turn doesn't add a second entry.
+
+**Duplicate extraction protection** (`agent/lib/extract-once.ts`). The same message means the same supplier and the same text, ignoring surrounding whitespace. It is not extracted again when:
+- it is being extracted right now (`in_progress`; concurrent calls share one model call, within one process);
+- it was handled in the same eve turn (`same_turn`; a failure is not retried automatically);
+- it was extracted successfully in the last 15 minutes (`recently_saved`).
+
+What a duplicate returns, and what isn't one:
+- A duplicate returns `duplicate: true`, `originalQuotationId`, `originalMessageId` and a `note`, with costs recalculated for the current requirement.
+- Only applied messages count. Pending ones are answered, not deduplicated.
+- Changed text is a new message.
+- A retry the buyer asks for in a later turn, with `supplierId`, is extracted again.
 
 ## Model
 
@@ -78,3 +163,9 @@ Each run's result is saved in the same folder, so you can inspect or replay it w
 - Live calls take about 100 s each.
 - Validation recognises the phrases in `agent/lib/quote/validation/lexicon.ts`. Other wording is not recognised, and negation ("GST not included") is not handled.
 - Conflict detection covers GST, freight, per-box rate and delivery time.
+- Identity and revisions are tested offline only: 316 scripted tests, network blocked. No live model has filled the revision keys (`withdrawn`, `replacement_words`) yet.
+- Whose GSTIN a quote shows is decided from keywords near it. Unusual wording is treated as unlabelled, and the tool then asks.
+- "Verified" for a contact rests on the agent setting `contactsConfirmedByBuyer` truthfully. The tool can't check the buyer really confirmed it.
+- Some protection is per process: in-flight sharing of concurrent duplicate calls. Two first quotes arriving at once for the same new requirement could create two procurements.
+- A quotation saved without a requirement (no procurement) is not attached to a procurement later.
+- RAG is not integrated in this branch.

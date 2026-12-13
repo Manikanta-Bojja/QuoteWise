@@ -17,7 +17,7 @@
  * - Nothing here calls a model or calculates a cost.
  */
 import type { DatabaseSync } from "node:sqlite";
-import type { ExtractionFailureStage, ExtractionResult, SchemaIssue } from "../quote/extract";
+import type { ExtractionFailureStage, ExtractionResult, RevisionSignals, SchemaIssue } from "../quote/extract";
 import { type Ambiguity, type Conflict, type Price, type Quotation, quotationSchema, type Requirement, requirementSchema } from "../quote/schema";
 import type { ValidationIssue } from "../quote/validation";
 import { factPaths, getPath, type AnyFact } from "../quote/validation/types";
@@ -37,6 +37,10 @@ export interface QuoteSource {
   procurementId?: number | null;
   /** Where the message came from in eve, kept in the message history. */
   eve?: EveOrigin;
+  /** The identity evidence given with the message, verified or not (kept in the history). */
+  evidence?: unknown;
+  /** The pending (unresolved or unconfirmed) history entry this message settles. */
+  resolvesMessageId?: number;
 }
 
 export interface EveOrigin {
@@ -76,22 +80,31 @@ export interface ListFilter {
   effective?: boolean;
 }
 
+/**
+ * Who vouches for a contact or address. Only `channel` (the platform integration: the sender's own
+ * number or address) and `buyer` (the buyer confirmed it) are verified and can identify a supplier.
+ * `unconfirmed_input` (e.g. read from the quote by a model) is kept for reference, never matched on.
+ */
+export type Verification = "channel" | "buyer" | "unconfirmed_input";
+export const isVerified = (v: Verification | null | undefined): v is "channel" | "buyer" => v === "channel" || v === "buyer";
+
 export interface Supplier {
   id: number;
   name: string;
   gstin: string | null;
   address: string | null;
-  contacts: { kind: "phone" | "email"; value: string }[];
-  /** No GSTIN, verified contact or address: known by name only, so never matched by it. */
+  addressVerifiedBy: Verification | null;
+  contacts: { kind: "phone" | "email"; value: string; verifiedBy: Verification }[];
+  /** No GSTIN, verified contact or verified address: known by name only, so never matched by it. */
   provisional: boolean;
   createdAt: string;
 }
 
-/** Verified identifiers, normalised by `identity.ts`. */
+/** Identifiers, normalised by `identity.ts`, each with who vouches for it. */
 export interface SupplierIdentifiers {
   gstin?: string;
-  address?: { value: string; key: string };
-  contacts?: { kind: "phone" | "email"; value: string; key: string }[];
+  address?: { value: string; key: string; verifiedBy: Verification };
+  contacts?: { kind: "phone" | "email"; value: string; key: string; verifiedBy: Verification }[];
 }
 
 export interface Procurement {
@@ -100,23 +113,47 @@ export interface Procurement {
   createdAt: string;
 }
 
-export type MessageAction = "created" | "updated" | "replaced" | "unchanged" | "not_applied";
+/**
+ * What a message did. Applied: created, updated, replaced, unchanged, not_applied (a failed
+ * revision). Pending, nothing applied: `unresolved` (the sender, GSTIN or procurement was unclear;
+ * no quotation, and no supplier unless it was certain) and `needs_confirmation` (a complete revised
+ * quote that did not say whether it replaces the earlier one).
+ */
+export type MessageAction = "created" | "updated" | "replaced" | "unchanged" | "not_applied" | "unresolved" | "needs_confirmation";
+export const PENDING_ACTIONS: readonly MessageAction[] = ["unresolved", "needs_confirmation"];
+
+export interface MessageResolution {
+  reason: string;
+  message: string;
+  candidateSupplierIds?: number[];
+  candidateProcurementIds?: number[];
+  /** For needs_confirmation: the earlier terms the new quote does not mention. */
+  omittedTerms?: string[];
+}
 
 export interface StoredMessage {
   id: number;
-  quotationId: number;
-  supplierId: number;
+  /** Null only for an unresolved message: never a guessed quotation. */
+  quotationId: number | null;
+  /** Null when the sender was unclear: never a guessed supplier. */
+  supplierId: number | null;
   procurementId: number | null;
   sourceText: string;
   channel: Channel | null;
   receivedAt: string;
-  outcome: "extracted" | "failed";
+  /** `not_extracted`: stopped before any model call (e.g. the sender was unclear). */
+  outcome: "extracted" | "failed" | "not_extracted";
   action: MessageAction;
   failure?: { stage: ExtractionFailureStage; message: string };
   /** This message's own extraction, before it was merged into the quotation. */
   extracted?: Quotation;
   issues: ValidationIssue[];
   changes?: { changed: string[]; withdrawn: string[] };
+  /** The message's checked revision signals (replaces / withdrawn), when it had any. */
+  revision?: RevisionSignals;
+  evidence?: unknown;
+  resolution?: MessageResolution;
+  resolvesMessageId?: number;
   eve: EveOrigin;
   /** Back-filled from a quotation saved before message history existed. */
   legacy: boolean;
@@ -144,6 +181,19 @@ export interface QuotationStore {
   applyUpdate(id: number, source: QuoteSource, result: Extract<ExtractionResult, { ok: true }>, update: AppliedUpdate): { quotation: StoredQuotation; message: StoredMessage };
   /** A failed revision message: record it; the quotation is left exactly as it was. */
   recordNotApplied(id: number, source: QuoteSource, failure: Extract<ExtractionResult, { ok: false }>): StoredMessage;
+  /**
+   * A message that was not applied yet: `unresolved` (no quotation; supplier only if certain) or
+   * `needs_confirmation` (its supplier's effective quotation). Nothing but the history changes.
+   */
+  recordPending(p: {
+    action: "unresolved" | "needs_confirmation";
+    supplierId: number | null;
+    quotationId: number | null;
+    procurementId: number | null;
+    source: QuoteSource;
+    result: ExtractionResult | null;
+    resolution: MessageResolution;
+  }): StoredMessage;
   get(id: number): StoredQuotation | undefined;
   list(filter?: ListFilter): StoredQuotation[];
   /** The supplier's effective quotation in this procurement, if it has one. */
@@ -154,13 +204,24 @@ export interface QuotationStore {
   addIdentifiers(id: number, identifiers: SupplierIdentifiers): Supplier;
   getSupplier(id: number): Supplier | undefined;
   supplierByGstin(gstin: string): Supplier | undefined;
+  /** The supplier owning this VERIFIED contact. Unconfirmed contacts never identify anyone. */
   supplierByContact(kind: "phone" | "email", key: string): Supplier | undefined;
+  /** Every supplier with this contact, verified or not (hints for the buyer, never identity). */
+  suppliersWithContact(kind: "phone" | "email", key: string): Supplier[];
+  /** Every supplier at this address, verified or not (hints, never identity on their own). */
+  suppliersAtAddress(addressKey: string): Supplier[];
   suppliersNamed(name: string): Supplier[];
+
+  /** The buyer's own GSTINs: never a supplier's. */
+  addBuyerGstin(gstin: string): void;
+  buyerGstins(): string[];
 
   createProcurement(requirement: Requirement): Procurement;
   getProcurement(id: number): Procurement | undefined;
   /** The latest procurement with exactly this requirement. */
   procurementFor(requirement: Requirement): Procurement | undefined;
+  /** Every procurement with exactly this requirement, oldest first. Same requirement ≠ same order. */
+  procurementsFor(requirement: Requirement): Procurement[];
 
   messages(filter?: MessageFilter): StoredMessage[];
   getMessage(id: number): StoredMessage | undefined;
@@ -190,15 +251,22 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
   const now = () => (options.now ?? (() => new Date()))().toISOString();
 
   const insertMessage = (
-    m: Pick<StoredMessage, "quotationId" | "supplierId" | "procurementId" | "action"> & { source: QuoteSource; result: ExtractionResult; changes?: StoredMessage["changes"] },
+    m: Pick<StoredMessage, "quotationId" | "supplierId" | "procurementId" | "action"> & {
+      source: QuoteSource;
+      result: ExtractionResult | null;
+      changes?: StoredMessage["changes"];
+      resolution?: MessageResolution;
+    },
   ): number => {
-    const failure = m.result.ok ? null : m.result;
-    const extracted = m.result.ok ? quotationSchema.parse(m.result.quotation) : null;
+    const failure = m.result && !m.result.ok ? m.result : null;
+    const ok = m.result?.ok ? m.result : null;
+    const extracted = ok ? quotationSchema.parse(ok.quotation) : null;
     const { lastInsertRowid } = db
       .prepare(
         `INSERT INTO quotation_messages (quotation_id, supplier_id, procurement_id, source_text, channel, received_at, outcome, action,
-           failure_stage, failure_message, failure_json, extracted_json, issues_json, changes_json, eve_session_id, eve_turn_id, eve_call_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           failure_stage, failure_message, failure_json, extracted_json, issues_json, changes_json, revision_json, evidence_json,
+           resolution_json, resolves_message_id, eve_session_id, eve_turn_id, eve_call_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         m.quotationId,
@@ -207,14 +275,18 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
         m.source.sourceText,
         m.source.channel ?? extracted?.supplier.channel ?? null,
         now(),
-        m.result.ok ? "extracted" : "failed",
+        ok ? "extracted" : failure ? "failed" : "not_extracted",
         m.action,
         failure?.stage ?? null,
         failure?.message ?? null,
         failureJson(failure),
         extracted ? JSON.stringify(extracted) : null,
-        JSON.stringify(m.result.ok ? m.result.issues : []),
+        JSON.stringify(ok ? ok.issues : []),
         m.changes ? JSON.stringify(m.changes) : null,
+        ok?.revision ? JSON.stringify(ok.revision) : null,
+        m.source.evidence !== undefined ? JSON.stringify(m.source.evidence) : null,
+        m.resolution ? JSON.stringify(m.resolution) : null,
+        m.source.resolvesMessageId ?? null,
         m.source.eve?.sessionId ?? null,
         m.source.eve?.turnId ?? null,
         m.source.eve?.callId ?? null,
@@ -225,9 +297,17 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
   const writeIdentifiers = (id: number, ids: SupplierIdentifiers) => {
     const at = now();
     if (ids.gstin) db.prepare("UPDATE suppliers SET gstin = ? WHERE id = ? AND gstin IS NULL").run(ids.gstin, id);
-    if (ids.address) db.prepare("UPDATE suppliers SET address = ?, address_key = ? WHERE id = ? AND address IS NULL").run(ids.address.value, ids.address.key, id);
+    if (ids.address) {
+      const { address: a } = ids;
+      db.prepare("UPDATE suppliers SET address = ?, address_key = ?, address_verified_by = ? WHERE id = ? AND address IS NULL").run(a.value, a.key, a.verifiedBy, id);
+      // The same address, now verified: upgrade (never downgrade, never replace a different one).
+      if (isVerified(a.verifiedBy)) db.prepare("UPDATE suppliers SET address_verified_by = ? WHERE id = ? AND address_key = ? AND address_verified_by = 'unconfirmed_input'").run(a.verifiedBy, id, a.key);
+    }
     for (const c of ids.contacts ?? []) {
-      db.prepare("INSERT INTO supplier_contacts (supplier_id, kind, value, value_key, created_at) VALUES (?, ?, ?, ?, ?)").run(id, c.kind, c.value, c.key, at);
+      db.prepare("INSERT OR IGNORE INTO supplier_contacts (supplier_id, kind, value, value_key, verified_by, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, c.kind, c.value, c.key, c.verifiedBy, at);
+      if (isVerified(c.verifiedBy)) {
+        db.prepare("UPDATE supplier_contacts SET verified_by = ? WHERE supplier_id = ? AND kind = ? AND value_key = ? AND verified_by = 'unconfirmed_input'").run(c.verifiedBy, id, c.kind, c.key);
+      }
     }
   };
 
@@ -320,7 +400,7 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
           );
         const id = Number(lastInsertRowid);
         writeProjections(id, quotation);
-        insertMessage({ quotationId: id, supplierId, procurementId, action: "created", source, result });
+        insertMessage({ quotationId: id, supplierId: supplierId!, procurementId, action: "created", source, result });
         return id;
       });
       return store.get(id)!;
@@ -351,6 +431,12 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
         const messageId = insertMessage({ quotationId: id, supplierId: current.supplier.id, procurementId: current.procurementId, action: "not_applied", source, result: failure });
         return store.getMessage(messageId)!;
       });
+    },
+
+    recordPending(p) {
+      if (p.action === "needs_confirmation" && (p.quotationId === null || p.supplierId === null)) throw new Error("needs_confirmation needs its quotation and supplier.");
+      const id = insertMessage({ ...p, quotationId: p.action === "unresolved" ? null : p.quotationId, changes: undefined });
+      return store.getMessage(id)!;
     },
 
     update(id, quotation, issues) {
@@ -436,9 +522,28 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
 
     supplierByContact(kind, key) {
       const row = db
-        .prepare("SELECT s.* FROM suppliers s JOIN supplier_contacts c ON c.supplier_id = s.id WHERE c.kind = ? AND c.value_key = ?")
+        .prepare("SELECT s.* FROM suppliers s JOIN supplier_contacts c ON c.supplier_id = s.id WHERE c.kind = ? AND c.value_key = ? AND c.verified_by IN ('channel', 'buyer')")
         .get(kind, key) as unknown as SupplierRow | undefined;
       return row && supplierFromRow(row, db);
+    },
+
+    suppliersWithContact(kind, key) {
+      return (
+        db.prepare("SELECT DISTINCT s.* FROM suppliers s JOIN supplier_contacts c ON c.supplier_id = s.id WHERE c.kind = ? AND c.value_key = ? ORDER BY s.id").all(kind, key) as unknown as SupplierRow[]
+      ).map((r) => supplierFromRow(r, db));
+    },
+
+    suppliersAtAddress(key) {
+      return (db.prepare("SELECT * FROM suppliers WHERE address_key = ? ORDER BY id").all(key) as unknown as SupplierRow[]).map((r) => supplierFromRow(r, db));
+    },
+
+    addBuyerGstin(gstin) {
+      if (store.supplierByGstin(gstin)) throw new Error(`GSTIN ${gstin} is saved as supplier ${store.supplierByGstin(gstin)!.id}'s; it cannot also be the buyer's.`);
+      db.prepare("INSERT OR IGNORE INTO buyer_gstins (gstin, created_at) VALUES (?, ?)").run(gstin, now());
+    },
+
+    buyerGstins() {
+      return (db.prepare("SELECT gstin FROM buyer_gstins ORDER BY gstin").all() as { gstin: string }[]).map((r) => r.gstin);
     },
 
     suppliersNamed(name) {
@@ -456,6 +561,10 @@ export function openQuotationStore(path?: string, options: { now?: () => Date } 
     getProcurement(id) {
       const row = db.prepare("SELECT * FROM procurements WHERE id = ?").get(id) as ProcurementRow | undefined;
       return row && procurementFromRow(row);
+    },
+
+    procurementsFor(requirement) {
+      return (db.prepare("SELECT * FROM procurements WHERE requirement_key = ? ORDER BY id").all(requirementKey(requirement)) as unknown as ProcurementRow[]).map(procurementFromRow);
     },
 
     procurementFor(requirement) {
@@ -505,15 +614,17 @@ interface SupplierRow {
   name: string;
   gstin: string | null;
   address: string | null;
+  address_verified_by: Verification | null;
   created_at: string;
 }
 
 function supplierFromRow(r: SupplierRow, db: DatabaseSync): Supplier {
-  const contacts = (db.prepare("SELECT kind, value FROM supplier_contacts WHERE supplier_id = ? ORDER BY kind, value_key").all(r.id) as unknown as Supplier["contacts"]).map((c) => ({
-    kind: c.kind,
-    value: c.value,
-  }));
-  return { id: r.id, name: r.name, gstin: r.gstin, address: r.address, contacts, provisional: !r.gstin && !r.address && contacts.length === 0, createdAt: r.created_at };
+  const contacts = (
+    db.prepare("SELECT kind, value, verified_by AS verifiedBy FROM supplier_contacts WHERE supplier_id = ? ORDER BY kind, value_key").all(r.id) as unknown as Supplier["contacts"]
+  ).map((c) => ({ kind: c.kind, value: c.value, verifiedBy: c.verifiedBy }));
+  const addressVerifiedBy = r.address ? (r.address_verified_by ?? "unconfirmed_input") : null;
+  const provisional = !r.gstin && !isVerified(addressVerifiedBy) && !contacts.some((c) => isVerified(c.verifiedBy));
+  return { id: r.id, name: r.name, gstin: r.gstin, address: r.address, addressVerifiedBy, contacts, provisional, createdAt: r.created_at };
 }
 
 interface ProcurementRow {
@@ -528,19 +639,23 @@ function procurementFromRow(r: ProcurementRow): Procurement {
 
 interface MessageRow {
   id: number;
-  quotation_id: number;
-  supplier_id: number;
+  quotation_id: number | null;
+  supplier_id: number | null;
   procurement_id: number | null;
   source_text: string;
   channel: string | null;
   received_at: string;
-  outcome: "extracted" | "failed";
+  outcome: StoredMessage["outcome"];
   action: MessageAction;
   failure_stage: string | null;
   failure_message: string | null;
   extracted_json: string | null;
   issues_json: string;
   changes_json: string | null;
+  revision_json: string | null;
+  evidence_json: string | null;
+  resolution_json: string | null;
+  resolves_message_id: number | null;
   eve_session_id: string | null;
   eve_turn_id: string | null;
   eve_call_id: string | null;
@@ -566,6 +681,10 @@ function messageFromRow(r: MessageRow): StoredMessage {
     ...(r.extracted_json && { extracted: quotationSchema.parse(JSON.parse(r.extracted_json)) }),
     issues: JSON.parse(r.issues_json),
     ...(r.changes_json && { changes: JSON.parse(r.changes_json) }),
+    ...(r.revision_json && { revision: JSON.parse(r.revision_json) }),
+    ...(r.evidence_json && { evidence: JSON.parse(r.evidence_json) }),
+    ...(r.resolution_json && { resolution: JSON.parse(r.resolution_json) }),
+    ...(r.resolves_message_id !== null && { resolvesMessageId: r.resolves_message_id }),
     eve,
     legacy: r.legacy === 1,
   };

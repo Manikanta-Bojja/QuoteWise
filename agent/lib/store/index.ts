@@ -3,10 +3,13 @@ export { defaultDatabasePath, MIGRATIONS, migrate, openDatabase } from "./databa
 export {
   type AppliedUpdate,
   type EveOrigin,
+  isVerified,
   type ListFilter,
   type MessageAction,
   type MessageFilter,
+  type MessageResolution,
   openQuotationStore,
+  PENDING_ACTIONS,
   type Procurement,
   type QuotationStore,
   type QuoteSource,
@@ -15,6 +18,7 @@ export {
   type StoredQuotation,
   type Supplier,
   type SupplierIdentifiers,
+  type Verification,
   supplierKey,
   withQuotationStore,
 } from "./quotations";

@@ -63,9 +63,9 @@ describe("schema and migrations", () => {
   it("creates every table and records each version once", () => {
     const tables = rows("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").map((r) => r.name);
     expect(tables).toEqual(
-      expect.arrayContaining(["schema_migrations", "suppliers", "quotations", "quotation_facts", "quotation_offers", "quotation_notes", "supplier_contacts", "procurements", "quotation_messages"]),
+      expect.arrayContaining(["schema_migrations", "suppliers", "quotations", "quotation_facts", "quotation_offers", "quotation_notes", "supplier_contacts", "procurements", "quotation_messages", "buyer_gstins"]),
     );
-    expect(rows("SELECT version FROM schema_migrations ORDER BY version")).toEqual([{ version: 1 }, { version: 2 }]);
+    expect(rows("SELECT version FROM schema_migrations ORDER BY version")).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
     expect(migrate(store.db)).toEqual([]); // already applied: nothing reruns
   });
 
@@ -77,8 +77,8 @@ describe("schema and migrations", () => {
 
   it("a failed migration leaves nothing behind", () => {
     const db = new DatabaseSync(":memory:");
-    expect(() => migrate(db, [...MIGRATIONS, { version: 3, name: "broken", sql: "CREATE TABLE t2 (a); SELECT * FROM missing_table;" }])).toThrow();
-    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }]);
+    expect(() => migrate(db, [...MIGRATIONS, { version: 4, name: "broken", sql: "CREATE TABLE t2 (a); SELECT * FROM missing_table;" }])).toThrow();
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 't2'").all()).toEqual([]);
     db.close();
   });

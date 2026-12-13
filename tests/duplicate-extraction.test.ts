@@ -83,6 +83,8 @@ const noEveCtx = () => ({ abortSignal: new AbortController().signal }) as unknow
 
 /** The incident's exact arguments. */
 const kaveriInput: Input = { text: kaveri.text, supplierName: "Kaveri Packwell", requirement: meenaRequirement };
+/** A follow-up for the same order: by its procurement id (a repeated requirement alone is asked about). */
+const sameOrder = (r: { procurementId: number | null }): Input => ({ ...kaveriInput, requirement: undefined, procurementId: r.procurementId ?? undefined });
 /** A saved result; fails the test if the tool asked for identity clarification instead. */
 const call = async (input: Input, ctx: Ctx) => {
   const r = (await extractTool.execute(input, ctx)) as AnyResult;
@@ -146,7 +148,7 @@ describe("the live Kaveri incident, replayed", () => {
     const failedBefore = records()[0];
 
     answers = ["ok"];
-    const retry = await call({ ...kaveriInput, supplierId: failed.supplierId }, eveCtx("turn_1"));
+    const retry = await call({ ...sameOrder(failed), supplierId: failed.supplierId }, eveCtx("turn_1"));
     expect(requests).toBe(2);
     expect(retry).toMatchObject({ quotationId: 2, status: "extracted", duplicate: false });
     expect(records().map((r) => [r.id, r.status])).toEqual([
@@ -160,7 +162,7 @@ describe("the live Kaveri incident, replayed", () => {
     answers = [400, "ok"];
     const failed = await call(kaveriInput, noEveCtx());
     expect(failed).toMatchObject({ quotationId: 1, status: "failed", duplicate: false });
-    expect(await call({ ...kaveriInput, supplierId: failed.supplierId }, noEveCtx())).toMatchObject({ quotationId: 2, status: "extracted", duplicate: false });
+    expect(await call({ ...sameOrder(failed), supplierId: failed.supplierId }, noEveCtx())).toMatchObject({ quotationId: 2, status: "extracted", duplicate: false });
     expect(requests).toBe(2);
   });
 });
@@ -255,7 +257,7 @@ describe("new or corrected quotes are always extracted", () => {
       q.validityDays = { status: "confirmed", value: 7, source: "Rate valid for 7 days" };
     });
     answers = ["ok"];
-    const r = await call({ ...corrected, supplierId: first.supplierId }, eveCtx("turn_0"));
+    const r = await call({ ...sameOrder(first), text: corrected.text, supplierId: first.supplierId }, eveCtx("turn_0"));
     expect(requests).toBe(2);
     expect(r).toMatchObject({ quotationId: 1, duplicate: false, action: "updated", update: { changed: ["validityDays"] } });
   });
@@ -263,7 +265,7 @@ describe("new or corrected quotes are always extracted", () => {
   it("corrected text after a failure, in the same turn: fresh extraction; the failure is kept", async () => {
     answers = [400, "ok"];
     const failed = await call(kaveriInput, eveCtx("turn_0"));
-    const r = await call({ ...corrected, supplierId: failed.supplierId }, eveCtx("turn_0"));
+    const r = await call({ ...sameOrder(failed), text: corrected.text, supplierId: failed.supplierId }, eveCtx("turn_0"));
     expect(requests).toBe(2);
     expect(r).toMatchObject({ quotationId: 2, status: "extracted", duplicate: false });
     expect(records().map((x) => x.status)).toEqual(["failed", "extracted"]);
@@ -271,8 +273,8 @@ describe("new or corrected quotes are always extracted", () => {
 
   it("the same text from a different named supplier is a different quote", async () => {
     answers = ["ok", "ok"];
-    await call(kaveriInput, eveCtx("turn_0"));
-    const r = await call({ ...kaveriInput, supplierName: "Kaveri Packwell Unit 2" }, eveCtx("turn_0"));
+    const first = await call(kaveriInput, eveCtx("turn_0"));
+    const r = await call({ ...sameOrder(first), supplierName: "Kaveri Packwell Unit 2" }, eveCtx("turn_0"));
     expect(requests).toBe(2);
     expect(r).toMatchObject({ duplicate: false, quotationId: 2 });
   });

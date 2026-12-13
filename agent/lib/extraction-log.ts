@@ -54,12 +54,12 @@ export interface ExtractionLogEntry {
   status?: "extracted" | "failed";
   failureStage?: string;
   /** On `extraction_saved` / `duplicate_reused`: what the message did, and where it went. */
-  action?: "created" | "updated" | "replaced" | "unchanged" | "not_applied";
+  action?: "created" | "updated" | "replaced" | "unchanged" | "not_applied" | "unresolved" | "needs_confirmation";
   messageId?: number;
   supplierId?: number;
   procurementId?: number | null;
-  /** On `identity_unresolved`: why nothing was saved. */
-  identity?: "ambiguous" | "conflict" | "invalid";
+  /** On `identity_unresolved`: why nothing was applied (the message is kept in history as pending). */
+  identity?: "ambiguous" | "conflict" | "invalid" | "gstin_unclear" | "procurement_unclear" | "replacement_unclear";
   /** On `duplicate_reused`: why no extraction was made (see extract-once.ts). */
   duplicateReason?: "in_progress" | "same_turn" | "recently_saved";
 }
@@ -155,9 +155,9 @@ export function extractionRequestLog(context: ExtractionLogContext) {
       });
     },
 
-    /** Nothing was saved: the sender's identity needs the buyer (ambiguous, conflicting or invalid evidence). */
-    unresolved(reason: NonNullable<ExtractionLogEntry["identity"]>) {
-      write({ event: "identity_unresolved", at: new Date().toISOString(), identity: reason });
+    /** Nothing was applied: the buyer must settle the sender, GSTIN, procurement or replacement first. The message is in history. */
+    unresolved(reason: NonNullable<ExtractionLogEntry["identity"]>, messageId?: number) {
+      write({ event: "identity_unresolved", at: new Date().toISOString(), identity: reason, ...(messageId !== undefined && { messageId }) });
     },
 
     /** No extraction was made: this quote was already handled; `record` is the original. */

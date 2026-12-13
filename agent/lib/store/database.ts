@@ -211,6 +211,95 @@ export const MIGRATIONS: Migration[] = [
                       WHERE e.supplier_id = q.supplier_id AND e.procurement_id IS q.procurement_id AND e.status = 'extracted');
     `,
   },
+  {
+    version: 3,
+    name: "unresolved and pending messages in history; contact verification",
+    rebuildsTables: true,
+    sql: `
+      -- History must also keep messages that were not applied to any quotation yet: the sender
+      -- (or the procurement, or the GSTIN) was unclear ('unresolved'), or a complete revised quote
+      -- did not say whether it replaces the earlier one ('needs_confirmation'). Such a message has no
+      -- quotation (and, if the sender is unclear, no supplier): never a guessed one.
+      -- Rebuilt because SQLite cannot drop NOT NULL in place. Rows and ids are copied unchanged.
+      DROP TRIGGER quotation_messages_no_update;
+      DROP TRIGGER quotation_messages_no_delete;
+      CREATE TABLE quotation_messages_v3 (
+        id                  INTEGER PRIMARY KEY,
+        quotation_id        INTEGER REFERENCES quotations(id),   -- NULL only when 'unresolved'
+        supplier_id         INTEGER REFERENCES suppliers(id),    -- NULL when the sender is unclear
+        procurement_id      INTEGER REFERENCES procurements(id),
+        source_text         TEXT NOT NULL,
+        channel             TEXT,
+        received_at         TEXT NOT NULL,
+        outcome             TEXT NOT NULL CHECK (outcome IN ('extracted', 'failed', 'not_extracted')),
+        action              TEXT NOT NULL CHECK (action IN ('created', 'updated', 'replaced', 'unchanged', 'not_applied', 'unresolved', 'needs_confirmation')),
+        failure_stage       TEXT,
+        failure_message     TEXT,
+        failure_json        TEXT,
+        extracted_json      TEXT,
+        issues_json         TEXT NOT NULL DEFAULT '[]',
+        changes_json        TEXT,
+        revision_json       TEXT,              -- the message's checked revision signals (replaces / withdrawn)
+        evidence_json       TEXT,              -- the identity evidence given with it, verified or not
+        resolution_json     TEXT,              -- why it was not applied: reason, question, candidate ids
+        resolves_message_id INTEGER REFERENCES quotation_messages_v3(id),  -- the pending message this one settles
+        eve_session_id      TEXT,
+        eve_turn_id         TEXT,
+        eve_call_id         TEXT,
+        legacy              INTEGER NOT NULL DEFAULT 0,
+        CHECK ((outcome = 'extracted') = (extracted_json IS NOT NULL)),
+        CHECK ((outcome = 'failed') = (failure_stage IS NOT NULL)),
+        CHECK ((action = 'unresolved') = (quotation_id IS NULL)),
+        CHECK (action = 'unresolved' OR supplier_id IS NOT NULL),
+        CHECK ((action IN ('unresolved', 'needs_confirmation')) = (resolution_json IS NOT NULL))
+      );
+      INSERT INTO quotation_messages_v3 (id, quotation_id, supplier_id, procurement_id, source_text, channel, received_at, outcome, action,
+          failure_stage, failure_message, failure_json, extracted_json, issues_json, changes_json, eve_session_id, eve_turn_id, eve_call_id, legacy)
+        SELECT id, quotation_id, supplier_id, procurement_id, source_text, channel, received_at, outcome, action,
+          failure_stage, failure_message, failure_json, extracted_json, issues_json, changes_json, eve_session_id, eve_turn_id, eve_call_id, legacy
+        FROM quotation_messages ORDER BY id;
+      DROP TABLE quotation_messages;
+      ALTER TABLE quotation_messages_v3 RENAME TO quotation_messages;
+      CREATE INDEX quotation_messages_quotation ON quotation_messages(quotation_id, id);
+      CREATE INDEX quotation_messages_supplier ON quotation_messages(supplier_id, id);
+      CREATE INDEX quotation_messages_text ON quotation_messages(action, id);
+      CREATE TRIGGER quotation_messages_no_update BEFORE UPDATE ON quotation_messages
+        BEGIN SELECT RAISE(ABORT, 'quotation_messages is append-only'); END;
+      CREATE TRIGGER quotation_messages_no_delete BEFORE DELETE ON quotation_messages
+        BEGIN SELECT RAISE(ABORT, 'quotation_messages is append-only'); END;
+
+      -- A contact identifies a supplier only when a trusted source verified it: the channel (the
+      -- sender's own number or address, from the platform integration) or the buyer's explicit
+      -- confirmation. Anything else (e.g. a number the agent read in the quote) is kept for
+      -- reference as 'unconfirmed_input' and never matched on. Only a verified contact has one
+      -- owner; unconfirmed ones may repeat across suppliers. Contacts saved before version 3 came
+      -- from agent input without that confirmation, so they become unconfirmed.
+      CREATE TABLE supplier_contacts_v3 (
+        supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+        kind        TEXT NOT NULL CHECK (kind IN ('phone', 'email')),
+        value       TEXT NOT NULL,
+        value_key   TEXT NOT NULL,
+        verified_by TEXT NOT NULL CHECK (verified_by IN ('channel', 'buyer', 'unconfirmed_input')),
+        created_at  TEXT NOT NULL,
+        PRIMARY KEY (supplier_id, kind, value_key)
+      );
+      INSERT INTO supplier_contacts_v3 (supplier_id, kind, value, value_key, verified_by, created_at)
+        SELECT supplier_id, kind, value, value_key, 'unconfirmed_input', created_at FROM supplier_contacts;
+      DROP TABLE supplier_contacts;
+      ALTER TABLE supplier_contacts_v3 RENAME TO supplier_contacts;
+      CREATE UNIQUE INDEX supplier_contacts_verified ON supplier_contacts(kind, value_key) WHERE verified_by IN ('channel', 'buyer');
+      CREATE INDEX supplier_contacts_key ON supplier_contacts(kind, value_key);
+      -- The same for a business address (used only together with the supplier's name).
+      ALTER TABLE suppliers ADD COLUMN address_verified_by TEXT CHECK (address_verified_by IN ('channel', 'buyer', 'unconfirmed_input'));
+      UPDATE suppliers SET address_verified_by = 'unconfirmed_input' WHERE address IS NOT NULL;
+
+      -- The buyer's own GSTINs: never taken as a supplier's.
+      CREATE TABLE buyer_gstins (
+        gstin      TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** Open (creating if needed) and migrate a database. ":memory:" for one that lasts as long as the handle. */

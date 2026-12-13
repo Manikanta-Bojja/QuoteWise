@@ -7,11 +7,16 @@ export default defineTool({
     "Extract ONE supplier message (a new quotation or a revision of one) and SAVE it.",
     "Pass the message exactly as received, one supplier per call. Never call it to compare saved quotes (use compare_suppliers).",
     "IDENTITY: a name alone never identifies a supplier. For a supplier already seen in this conversation pass its supplierId",
-    "(or the quotationId the message revises). Pass a GSTIN, or a phone / email / business address only when verified",
-    "(from the channel or the buyer). If the result says needsClarification, nothing was saved: ask the buyer which supplier",
-    "it is (show the candidates) and call again with supplierId, or newSupplier: true if the buyer says it is a different business.",
-    "PROCUREMENT: pass the procurementId from earlier results for the same buying need (or the requirement; the same",
-    "requirement reuses its procurement). A new buying need gets its own procurement and never overwrites older quotations.",
+    "(or the quotationId the message revises). A phone, email or address identifies a supplier only with contactsConfirmedByBuyer:",
+    "true, which you may set ONLY when the buyer typed or confirmed those details themself; never for details read from the quote.",
+    "A business address counts only together with the supplier name. Pass supplierGstin only when it is the supplier's; the",
+    "buyer's own GSTIN goes in buyerGstin. If the result says needsClarification, nothing was applied (the message is kept in",
+    "history): ask the buyer the question in `message` (show candidates) and call again with the SAME text plus the answer",
+    "(supplierId, newSupplier, supplierGstin / buyerGstin, procurementId / newProcurement, or revisionMode). It is not read again.",
+    "PROCUREMENT: pass the procurementId from earlier results for the same buying need. A requirement alone creates a",
+    "procurement only if none has that requirement; otherwise the buyer is asked, because the same requirement can be a different order.",
+    "COMPLETE REVISED QUOTE: if it does not say whether it replaces the earlier one, the buyer is asked (reason",
+    "replacement_unclear, omittedTerms); answer with revisionMode 'replace' (drop omitted terms) or 'merge' (keep them).",
     "RESULT: supplierId, procurementId, quotationId, messageId and action: 'created' (new quotation), 'updated' (the supplier's",
     "revision was applied to its existing quotation in place; `update` lists what changed or was withdrawn), 'replaced'",
     "(the message replaced the earlier quotation as a whole), 'unchanged', or 'not_applied' (the message could not be read;",
@@ -26,9 +31,16 @@ export default defineTool({
     quotationId: z.number().int().positive().optional().describe("The saved quotation this message revises, from an earlier result"),
     newSupplier: z.boolean().optional().describe("Only when the buyer confirmed it is a different business from a same-named saved supplier"),
     supplierGstin: z.string().optional().describe("The supplier's GSTIN"),
-    supplierPhone: z.string().optional().describe("Verified phone number of the sender (e.g. the WhatsApp number)"),
-    supplierEmail: z.string().optional().describe("Verified email address of the sender"),
-    supplierAddress: z.string().optional().describe("Verified business address"),
+    supplierPhone: z.string().optional().describe("Phone number of the sender; unverified unless contactsConfirmedByBuyer"),
+    supplierEmail: z.string().optional().describe("Email address of the sender; unverified unless contactsConfirmedByBuyer"),
+    supplierAddress: z.string().optional().describe("Business address; unverified unless contactsConfirmedByBuyer; used only with the name"),
+    contactsConfirmedByBuyer: z
+      .boolean()
+      .optional()
+      .describe("True ONLY if the buyer typed or confirmed this phone / email / address themself. Never for details taken from the quote"),
+    buyerGstin: z.string().optional().describe("The buyer's own GSTIN (never a supplier's), e.g. when the quote shows it"),
+    newProcurement: z.boolean().optional().describe("Only when the buyer said this is a separate order, even though the requirement matches an existing procurement"),
+    revisionMode: z.enum(["replace", "merge"]).optional().describe("The buyer's answer for a complete revised quote: replace the earlier quotation, or merge into it"),
     channel: channelSchema.optional().describe("Where the message came from, if known"),
     procurementId: z.number().int().positive().optional().describe("The buying need this belongs to, from an earlier result"),
     requirement: requirementSchema.optional().describe("The buyer's requirement, if already stated"),
@@ -51,6 +63,8 @@ export default defineTool({
           sourceText: text,
           channel,
           procurementId: input.procurementId,
+          newProcurement: input.newProcurement,
+          revisionMode: input.revisionMode,
           requirement,
           supplier: {
             name: supplierName,
@@ -61,6 +75,9 @@ export default defineTool({
             phone: input.supplierPhone,
             email: input.supplierEmail,
             address: input.supplierAddress,
+            buyerGstin: input.buyerGstin,
+            // The tool cannot know the channel's own sender details; only the buyer's confirmation verifies.
+            ...(input.contactsConfirmedByBuyer && { verifiedBy: "buyer" as const }),
           },
         },
         { abortSignal: ctx.abortSignal, onModelEvent: log.record, eve },
@@ -70,15 +87,24 @@ export default defineTool({
       throw error;
     }
     if (outcome.kind === "needs_clarification") {
-      log.unresolved(outcome.reason);
-      return { saved: false as const, needsClarification: true as const, reason: outcome.reason, message: outcome.message, candidates: outcome.candidates };
+      log.unresolved(outcome.reason, outcome.messageId);
+      return {
+        saved: false as const,
+        needsClarification: true as const,
+        reason: outcome.reason,
+        message: outcome.message,
+        candidates: outcome.candidates,
+        messageId: outcome.messageId,
+        ...(outcome.procurementCandidates && { procurementCandidates: outcome.procurementCandidates }),
+        ...(outcome.quotation && { quotationId: outcome.quotation.id, supplierId: outcome.supplier?.id, procurementId: outcome.procurementId ?? null, omittedTerms: outcome.omittedTerms }),
+      };
     }
 
     const { quotation, message, supplier, procurementId, action, changes, duplicate } = outcome;
     // Costs are always recalculated: for this call's requirement, else the procurement's.
     const need = requirement ?? (procurementId === null ? undefined : await withQuotationStore((s) => s.getProcurement(procurementId)?.requirement));
     const where = { action, messageId: message.id, supplierId: supplier.id, procurementId };
-    const messageOutcome = { id: quotation.id, status: message.outcome, ...(message.failure && { failure: message.failure }) };
+    const messageOutcome = { id: quotation.id, status: message.outcome === "failed" ? ("failed" as const) : ("extracted" as const), ...(message.failure && { failure: message.failure }) };
     const view = {
       ...savedExtractionView(quotation, need),
       supplierId: supplier.id,

@@ -127,6 +127,31 @@ export function mergeRevision(current: Quotation, revision: Quotation, signals: 
   return { quotation: merged, action, changed, withdrawn };
 }
 
+/** How many facts besides the price a message must state to count as a complete quotation. */
+export const COMPLETE_QUOTE_MIN_OTHER_FACTS = 3;
+
+/**
+ * Whether a revision is a complete quotation whose intent is unclear: it states the price and at
+ * least `COMPLETE_QUOTE_MIN_OTHER_FACTS` other facts, does not say it replaces the earlier quote,
+ * and the earlier quote has terms it does not address (`omitted`). Merging would keep those terms
+ * active; replacing would drop them. Neither is safe to guess, so the buyer is asked.
+ * Nothing omitted: merging and replacing give the same facts, so there is nothing to ask.
+ */
+export function unclearReplacement(current: Quotation, revision: Quotation, signals: RevisionSignals = { withdrawn: [] }): { omitted: string[] } | undefined {
+  if (signals.replaces) return undefined;
+  const statedUnits = UNITS.filter((u) => stated(read(revision, u)));
+  if (!statedUnits.includes("pricing") || statedUnits.length - 1 < COMPLETE_QUOTE_MIN_OTHER_FACTS) return undefined;
+  const addressed = new Set<string>(statedUnits);
+  for (const w of signals.withdrawn) addressed.add(w.field === "offers" ? "otherOffers" : WITHDRAWN_UNIT[w.field]);
+  for (const f of [...revision.conflicts.map((c) => c.field), ...revision.ambiguities.map((a) => a.field)]) {
+    const unit = unitOfField(f);
+    if (unit) addressed.add(unit);
+  }
+  const omitted: string[] = UNITS.filter((u) => !addressed.has(u) && stated(read(current, u)));
+  if (current.otherOffers.length && !revision.otherOffers.length && !addressed.has("otherOffers")) omitted.push("otherOffers");
+  return omitted.length ? { omitted } : undefined;
+}
+
 /** For the agent and the history: which unit an ambiguity's free-text field is about. */
 export function unitOfField(field: string): Unit | undefined {
   const f = field.toLowerCase();

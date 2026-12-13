@@ -27,7 +27,7 @@ const { default: extractTool } = await import("../agent/tools/extract_quotation"
 const { default: compareTool } = await import("../agent/tools/compare_suppliers");
 const { resetDuplicateGuard } = await import("../agent/lib/extract-once");
 const { MIGRATIONS, migrate, openQuotationStore } = await import("../agent/lib/store");
-const { normalizeGstin, gstinInText, phoneKey } = await import("../agent/lib/store/identity");
+const { normalizeGstin, gstinInText, gstinsInText, phoneKey, resolveSupplier } = await import("../agent/lib/store/identity");
 const { UNKNOWN_PRICE } = await import("../agent/lib/quote/schema");
 const { challengeQuoteTexts } = await import("./fixtures/challenge-quote-texts");
 const { challengeQuotes, meenaRequirement } = await import("./fixtures/challenge-quotes");
@@ -154,7 +154,7 @@ describe("supplier identity", () => {
   it("1. two businesses with the same name but different GSTINs stay separate suppliers, each with its own quotation", async () => {
     const a = await kaveriFirst({ supplierGstin: GSTIN_A });
     replies.push(faithfulReply("Kaveri Packwell"));
-    const b = extracted(await saved({ text: `${kaveri.text} (Jodhpur branch)`, supplierName: "Kaveri Packwell", supplierGstin: GSTIN_B, requirement: meenaRequirement }));
+    const b = extracted(await saved({ text: `${kaveri.text} (Jodhpur branch)`, supplierName: "Kaveri Packwell", supplierGstin: GSTIN_B, procurementId: a.procurementId! }));
     expect(b.supplierId).not.toBe(a.supplierId);
     expect(b.quotationId).not.toBe(a.quotationId);
     expect([a.action, b.action]).toEqual(["created", "created"]);
@@ -183,20 +183,20 @@ describe("supplier identity", () => {
 
   it("3. with no GSTIN, a verified phone number matches the supplier (in any format); an email too", async () => {
     expect(phoneKey("+91 98290-12345")).toBe(phoneKey("09829012345"));
-    const first = await kaveriFirst({ supplierPhone: "+91 98290-12345" });
+    const first = await kaveriFirst({ supplierPhone: "+91 98290-12345", contactsConfirmedByBuyer: true });
     replies.push(revisedPriceReply());
-    const update = await saved({ text: REVISED_PRICE, supplierPhone: "09829012345", procurementId: first.procurementId! });
+    const update = await saved({ text: REVISED_PRICE, supplierPhone: "09829012345", contactsConfirmedByBuyer: true, procurementId: first.procurementId! });
     expect(update).toMatchObject({ supplierId: first.supplierId, quotationId: first.quotationId, action: "updated", provisionalSupplier: false });
 
     replies.push(deliveryReply());
-    const byEmail = await saved({ text: DELIVERY_ONLY, supplierId: first.supplierId, supplierEmail: "Sales@Kaveri.example", procurementId: first.procurementId! });
+    const byEmail = await saved({ text: DELIVERY_ONLY, supplierId: first.supplierId, supplierEmail: "Sales@Kaveri.example", contactsConfirmedByBuyer: true, procurementId: first.procurementId! });
     expect(byEmail.supplierId).toBe(first.supplierId);
     replies.push(revisionReply((q) => (q.moq = { status: "confirmed", value: 500, source: "MOQ to 500" })));
-    const again = await saved({ text: "We can reduce the MOQ to 500.", supplierEmail: "sales@kaveri.example", procurementId: first.procurementId! });
+    const again = await saved({ text: "We can reduce the MOQ to 500.", supplierEmail: "sales@kaveri.example", contactsConfirmedByBuyer: true, procurementId: first.procurementId! });
     expect(again.supplierId).toBe(first.supplierId);
   });
 
-  it("4. a name alone never merges: the buyer is asked, nothing is read or saved; then the answer is used", async () => {
+  it("4. a name alone never merges: the buyer is asked, nothing is read or applied (the message is kept); then the answer is used", async () => {
     const first = await kaveriFirst();
     expect(first.provisionalSupplier).toBe(true);
     const before = requests;
@@ -204,7 +204,7 @@ describe("supplier identity", () => {
     expect(ask).toMatchObject({ needsClarification: true, reason: "ambiguous" });
     expect(ask.candidates).toEqual([expect.objectContaining({ supplierId: first.supplierId, name: "Kaveri Packwell", latestQuotationId: first.quotationId, provisional: true })]);
     expect(requests).toBe(before); // no model call
-    expect(withStore((s) => [s.list().length, s.messages().length])).toEqual([1, 1]);
+    expect(withStore((s) => [s.list().length, s.messages().map((m) => m.action)])).toEqual([1, ["created", "unresolved"]]);
 
     // The buyer says it is a different business with the same name.
     replies.push(revisionReply((q) => {
@@ -221,8 +221,8 @@ describe("supplier identity", () => {
 
     // Conflicting evidence is never resolved by guessing.
     withStore((s) => s.addIdentifiers(first.supplierId, { gstin: GSTIN_A }));
-    withStore((s) => s.addIdentifiers(other.supplierId, { contacts: [{ kind: "phone", value: "9829012345", key: "9829012345" }] }));
-    const conflict = await clarify({ text: "Delivery 3 din.", supplierGstin: GSTIN_A, supplierPhone: "9829012345" });
+    withStore((s) => s.addIdentifiers(other.supplierId, { contacts: [{ kind: "phone", value: "9829012345", key: "9829012345", verifiedBy: "buyer" }] }));
+    const conflict = await clarify({ text: "Delivery 3 din.", supplierGstin: GSTIN_A, supplierPhone: "9829012345", contactsConfirmedByBuyer: true });
     expect(conflict.reason).toBe("conflict");
     expect(requests).toBe(before + 1);
   });
@@ -351,7 +351,7 @@ describe("revised quotations", () => {
 });
 
 describe("procurements", () => {
-  it("11. a new requirement is a new procurement: its quote never overwrites the older one; the same requirement is reused", async () => {
+  it("11. a new requirement is a new procurement: its quote never overwrites the older one; the same order is named by its id", async () => {
     const first = await kaveriFirst();
     const bigger = { ...meenaRequirement, quantity: 2000 };
     replies.push(revisedPriceReply());
@@ -360,9 +360,12 @@ describe("procurements", () => {
     expect(second.quotationId).not.toBe(first.quotationId);
     expect(second.action).toBe("created");
     expect(withStore((s) => extractedOf(s.get(first.quotationId)).quotation.pricing)).toEqual(first.quotation.pricing);
-    // The same requirement again → the same procurement → an update of that one only.
+    // The same requirement again is not assumed to be the same order: asked, nothing read.
+    const ask = await clarify({ text: DELIVERY_ONLY, supplierId: first.supplierId, requirement: { ...meenaRequirement } });
+    expect(ask).toMatchObject({ reason: "procurement_unclear", procurementCandidates: [expect.objectContaining({ procurementId: first.procurementId })] });
+    // Named by its id → an update of that one only.
     replies.push(deliveryReply());
-    const third = await saved({ text: DELIVERY_ONLY, supplierId: first.supplierId, requirement: { ...meenaRequirement } });
+    const third = await saved({ text: DELIVERY_ONLY, supplierId: first.supplierId, procurementId: first.procurementId! });
     expect(third).toMatchObject({ procurementId: first.procurementId, quotationId: first.quotationId, action: "updated" });
     expect(withStore((s) => extractedOf(s.get(second.quotationId)).quotation.delivery)).toEqual(second.quotation.delivery);
     // Comparing one procurement uses only its quotations.
@@ -394,7 +397,7 @@ describe("duplicate protection with identities", () => {
   it("13. same name and identical text from two different businesses are not deduplicated", async () => {
     const a = await kaveriFirst({ supplierGstin: GSTIN_A });
     replies.push(faithfulReply("Kaveri Packwell"));
-    const b = await saved({ text: kaveri.text, supplierName: "Kaveri Packwell", supplierGstin: GSTIN_B, requirement: meenaRequirement });
+    const b = await saved({ text: kaveri.text, supplierName: "Kaveri Packwell", supplierGstin: GSTIN_B, procurementId: a.procurementId! });
     expect(b).toMatchObject({ duplicate: false, action: "created" });
     expect(b.supplierId).not.toBe(a.supplierId);
     expect(requests).toBe(2);
@@ -426,7 +429,7 @@ describe("migration of an existing database", () => {
 
     const store = openQuotationStore(file);
     try {
-      expect(store.db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }]);
+      expect(store.db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(store.list().map((r) => [r.id, r.supplier.id, r.status, r.sourceText, r.procurementId])).toEqual([
         [1, 1, "failed", kaveri.text, null],
@@ -453,6 +456,180 @@ describe("migration of an existing database", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe("hardening", () => {
+  it("H1. a message whose sender is unclear is kept in the append-only history, with no supplier or quotation; the answer applies it without reading it again", async () => {
+    const first = await kaveriFirst();
+    const before = withStore((s) => s.get(first.quotationId));
+    // Name only: asked before reading. Asked again in the same turn with nothing new: not appended twice.
+    const ask = await clarify({ text: REVISED_PRICE, supplierName: "Kaveri Packwell" });
+    expect((await clarify({ text: REVISED_PRICE, supplierName: "Kaveri Packwell" })).messageId).toBe(ask.messageId);
+    expect(withStore((s) => s.getMessage(ask.messageId))).toMatchObject({
+      action: "unresolved",
+      outcome: "not_extracted",
+      supplierId: null,
+      quotationId: null,
+      procurementId: null,
+      sourceText: REVISED_PRICE,
+      resolution: { reason: "ambiguous", candidateSupplierIds: [first.supplierId] },
+      evidence: { name: "Kaveri Packwell" },
+    });
+    // Read, then unclear: no name given, and the quote's own name matches a saved supplier.
+    replies.push(deliveryReply());
+    const n = requests;
+    const read = await clarify({ text: DELIVERY_ONLY });
+    expect(requests).toBe(n + 1);
+    expect(withStore((s) => s.getMessage(read.messageId))).toMatchObject({ action: "unresolved", outcome: "extracted", supplierId: null, quotationId: null });
+    expect(withStore((s) => s.get(first.quotationId))).toEqual(before);
+    // The buyer's answer: applied from the stored reading (no second request) and linked to the pending entry.
+    const applied = await saved({ text: DELIVERY_ONLY, supplierId: first.supplierId, procurementId: first.procurementId! }, "turn_1");
+    expect(requests).toBe(n + 1);
+    expect(applied).toMatchObject({ action: "updated", quotationId: first.quotationId, update: { changed: ["delivery"] } });
+    expect(withStore((s) => s.getMessage(applied.messageId)!.resolvesMessageId)).toBe(read.messageId);
+    // Invalid evidence is kept too.
+    expect((await clarify({ text: "GSTIN 08ABCDE1234F1Z1 hai", supplierGstin: "08ABCDE1234F1Z1" })).reason).toBe("invalid");
+    expect(withStore((s) => s.messages().map((m) => m.action))).toEqual(["created", "unresolved", "unresolved", "updated", "unresolved"]);
+    withStore((s) => expect(() => s.db.prepare("DELETE FROM quotation_messages WHERE action = 'unresolved'").run()).toThrow(/append-only/));
+  });
+
+  it("H2. an address identifies a supplier only together with the same name, and only when both addresses are verified", async () => {
+    const ADDR = "Plot 12, Sitapura Industrial Area, Jaipur";
+    const first = await kaveriFirst({ supplierAddress: ADDR, contactsConfirmedByBuyer: true });
+    expect(first.provisionalSupplier).toBe(false);
+    const n = requests;
+    // A verified address alone (no name): never an identity.
+    const alone = await clarify({ text: DELIVERY_ONLY, supplierAddress: ADDR.toUpperCase(), contactsConfirmedByBuyer: true });
+    expect(alone).toMatchObject({ reason: "ambiguous", candidates: [expect.objectContaining({ supplierId: first.supplierId })] });
+    // The same address under another name: not merged.
+    expect((await clarify({ text: DELIVERY_ONLY, supplierName: "Sitapura Cartons", supplierAddress: ADDR, contactsConfirmedByBuyer: true })).reason).toBe("ambiguous");
+    // The same name with an unverified address: asked, not matched.
+    expect((await clarify({ text: DELIVERY_ONLY, supplierName: "Kaveri Packwell", supplierAddress: ADDR })).reason).toBe("ambiguous");
+    expect(requests).toBe(n);
+    // Name AND verified address: that supplier.
+    replies.push(deliveryReply());
+    const both = await saved({ text: DELIVERY_ONLY, supplierName: "kaveri packwell", supplierAddress: ADDR, contactsConfirmedByBuyer: true, procurementId: first.procurementId! });
+    expect(both).toMatchObject({ supplierId: first.supplierId, quotationId: first.quotationId, action: "updated" });
+  });
+
+  it("H3. a phone or email that is not verified (e.g. read from the quote) never identifies a supplier; the buyer's confirmation does", async () => {
+    const PHONE = "98290 12345";
+    const first = await kaveriFirst({ supplierPhone: PHONE }); // passed without the buyer's confirmation
+    expect(first.provisionalSupplier).toBe(true);
+    expect(withStore((s) => s.getSupplier(first.supplierId)!.contacts)).toEqual([{ kind: "phone", value: PHONE, verifiedBy: "unconfirmed_input" }]);
+    const n = requests;
+    const ask = await clarify({ text: REVISED_PRICE, supplierPhone: "+91 9829012345" });
+    expect(ask).toMatchObject({ reason: "ambiguous", candidates: [expect.objectContaining({ supplierId: first.supplierId, contacts: [`${PHONE} (unverified)`] })] });
+    expect(requests).toBe(n);
+    // The buyer confirms the number for this supplier: verified from now on.
+    replies.push(revisedPriceReply());
+    await saved({ text: REVISED_PRICE, supplierId: first.supplierId, supplierPhone: PHONE, contactsConfirmedByBuyer: true, procurementId: first.procurementId! });
+    expect(withStore((s) => s.getSupplier(first.supplierId))).toMatchObject({ provisional: false, contacts: [{ kind: "phone", value: PHONE, verifiedBy: "buyer" }] });
+    replies.push(deliveryReply());
+    const byPhone = await saved({ text: DELIVERY_ONLY, supplierPhone: "09829012345", contactsConfirmedByBuyer: true, procurementId: first.procurementId! });
+    expect(byPhone).toMatchObject({ supplierId: first.supplierId, quotationId: first.quotationId, action: "updated" });
+  });
+
+  it("H4. the buyer's GSTIN is never taken as the supplier's; a GSTIN whose owner is unclear is asked about", async () => {
+    const BUYER = "27AAPFU0939F1ZV";
+    expect(gstinsInText(`Our GSTIN ${GSTIN_A}, your GSTIN ${BUYER}`)).toEqual([
+      { gstin: GSTIN_A, label: "supplier" },
+      { gstin: BUYER, label: "buyer" },
+    ]);
+    // Labelled as the buyer's: ignored.
+    replies.push(faithfulReply("Kaveri Packwell"));
+    const a = await saved({ text: `${kaveri.text} Bill to your GSTIN ${BUYER}.`, supplierName: "Kaveri Packwell", requirement: meenaRequirement });
+    expect(withStore((s) => s.getSupplier(a.supplierId)!.gstin)).toBeNull();
+    // Unlabelled, the buyer's GSTIN not on record, no supplier has it: asked; nothing read or applied.
+    const n = requests;
+    const unclear = `GSTIN ${BUYER}. ${DELIVERY_ONLY}`;
+    expect(await clarify({ text: unclear, supplierId: a.supplierId, procurementId: a.procurementId! })).toMatchObject({ reason: "gstin_unclear" });
+    expect(requests).toBe(n);
+    // The buyer says it is theirs: recorded as the buyer's; the message applies; the supplier gets no GSTIN.
+    replies.push(deliveryReply());
+    expect(await saved({ text: unclear, supplierId: a.supplierId, procurementId: a.procurementId!, buyerGstin: BUYER })).toMatchObject({ action: "updated", supplierId: a.supplierId });
+    expect(withStore((s) => [s.buyerGstins(), s.getSupplier(a.supplierId)!.gstin])).toEqual([[BUYER], null]);
+    // On record now: given as a supplier's GSTIN it is refused; unlabelled in a quote it is skipped.
+    expect((await clarify({ text: `${DELIVERY_ONLY} ji`, supplierId: a.supplierId, supplierGstin: BUYER })).reason).toBe("invalid");
+    // "Our GSTIN" is the supplier's; and with the buyer's on record, another unlabelled GSTIN is the supplier's.
+    replies.push(deliveryReply());
+    await saved({ text: `Our GSTIN ${GSTIN_A}. Bill to GSTIN ${BUYER}. ${DELIVERY_ONLY}`, supplierId: a.supplierId, procurementId: a.procurementId! });
+    expect(withStore((s) => s.getSupplier(a.supplierId)!.gstin)).toBe(GSTIN_A);
+    expect(withStore((s) => resolveSupplier(s, { name: "Om Cartons" }, `GSTIN ${GSTIN_B}, ${BUYER}`))).toMatchObject({ kind: "new", identifiers: { gstin: GSTIN_B } });
+  });
+
+  it("H5. a complete revised quote that does not say whether it replaces the earlier one is held for the buyer; then merged or replaced as told", async () => {
+    const first = await kaveriFirst();
+    const p = first.procurementId!;
+    const before = withStore((s) => s.get(first.quotationId));
+    const full = (rate: number, text: string) => {
+      replies.push(
+        revisionReply((q) => {
+          q.pricing.amountInr = { status: "confirmed", value: rate, source: `₹${rate}/pc` };
+          q.pricing.basis = { status: "confirmed", value: "per_piece", source: `₹${rate}/pc` };
+          q.gst = { status: "confirmed", value: { mode: "exclusive", ratePercent: 18 }, source: "+ GST 18%" };
+          q.delivery = { status: "confirmed", value: { kind: "delivery", minDays: 6, maxDays: 6 }, source: "Delivery 6 din" };
+          q.validityDays = { status: "confirmed", value: 7, source: "Rate valid 7 days" };
+        }),
+      );
+      return text;
+    };
+    const T1 = full(13, "Revised quote: rate ₹13/pc + GST 18%. Delivery 6 din. Rate valid 7 days.");
+    const ask = await clarify({ text: T1, supplierId: first.supplierId, procurementId: p });
+    expect(ask).toMatchObject({ reason: "replacement_unclear", quotationId: first.quotationId, omittedTerms: ["spec.ply", "spec.dimensions", "moq"] });
+    expect(withStore((s) => s.get(first.quotationId))).toEqual(before);
+    expect(withStore((s) => s.getMessage(ask.messageId))).toMatchObject({ action: "needs_confirmation", quotationId: first.quotationId, supplierId: first.supplierId, outcome: "extracted" });
+    // "merge": the omitted terms stay, from the stored reading (no second request).
+    const n = requests;
+    const merged = extracted(await saved({ text: T1, supplierId: first.supplierId, procurementId: p, revisionMode: "merge" }));
+    expect(requests).toBe(n);
+    expect(merged).toMatchObject({ action: "updated", quotationId: first.quotationId });
+    expect([merged.quotation.moq, merged.quotation.pricing.amountInr]).toEqual([first.quotation.moq, { status: "confirmed", value: 13, source: "₹13/pc" }]);
+    expect(withStore((s) => s.getMessage(merged.messageId)!.resolvesMessageId)).toBe(ask.messageId);
+    // Another complete quote, "replace": the omitted terms are dropped, not kept active.
+    const T2 = full(12, "Final offer: rate ₹12/pc + GST 18%. Delivery 6 din. Rate valid 7 days.");
+    expect((await clarify({ text: T2, supplierId: first.supplierId, procurementId: p })).omittedTerms).toEqual(["spec.ply", "spec.dimensions", "moq"]);
+    const replaced = extracted(await saved({ text: T2, supplierId: first.supplierId, procurementId: p, revisionMode: "replace" }));
+    expect(replaced).toMatchObject({ action: "replaced", quotationId: first.quotationId });
+    expect([replaced.quotation.moq.status, replaced.quotation.spec.ply.status, replaced.quotation.pricing.amountInr]).toEqual(["unknown", "unknown", { status: "confirmed", value: 12, source: "₹12/pc" }]);
+    expect(withStore((s) => s.messages({ quotationId: first.quotationId }).map((m) => m.action))).toEqual(["created", "needs_confirmation", "updated", "needs_confirmation", "replaced"]);
+  });
+
+  it("H6. an identical requirement never silently picks an existing order: an explicit id reuses it, newProcurement starts a separate one", async () => {
+    const first = await kaveriFirst();
+    const nilgiri = challengeQuoteTexts.find((t) => t.supplierName === "Nilgiri Boxes")!;
+    const n = requests;
+    const ask = await clarify({ text: nilgiri.text, supplierName: "Nilgiri Boxes", requirement: meenaRequirement });
+    expect(ask).toMatchObject({ reason: "procurement_unclear", procurementCandidates: [expect.objectContaining({ procurementId: first.procurementId, quotationIds: [first.quotationId] })] });
+    expect(requests).toBe(n);
+    expect(withStore((s) => s.getMessage(ask.messageId))).toMatchObject({
+      action: "unresolved",
+      supplierId: null,
+      quotationId: null,
+      resolution: { reason: "procurement_unclear", candidateProcurementIds: [first.procurementId] },
+    });
+    expect(withStore((s) => s.suppliersNamed("Nilgiri Boxes"))).toEqual([]); // nothing created
+    // Explicit id: the same order.
+    replies.push(faithfulReply("Nilgiri Boxes"));
+    expect(await saved({ text: nilgiri.text, supplierName: "Nilgiri Boxes", procurementId: first.procurementId! })).toMatchObject({ procurementId: first.procurementId, action: "created" });
+    // newProcurement: a separate order with the same requirement; the first order's quotation is untouched.
+    replies.push(deliveryReply());
+    const separate = await saved({ text: DELIVERY_ONLY, supplierId: first.supplierId, requirement: meenaRequirement, newProcurement: true });
+    expect(separate).toMatchObject({ action: "created" });
+    expect(separate.procurementId).not.toBe(first.procurementId);
+    expect(withStore((s) => extractedOf(s.get(first.quotationId)).quotation.delivery)).toEqual(first.quotation.delivery);
+    // Two orders share the requirement now: both offered, neither picked.
+    const two = await clarify({ text: REVISED_PRICE, supplierId: first.supplierId, requirement: meenaRequirement });
+    expect(two.procurementCandidates?.map((c) => c.procurementId)).toEqual([first.procurementId, separate.procurementId]);
+    // Both at once is refused; a quotation reference uses its own procurement.
+    expect((await clarify({ text: REVISED_PRICE, supplierId: first.supplierId, procurementId: first.procurementId!, newProcurement: true })).reason).toBe("invalid");
+    replies.push(revisedPriceReply());
+    expect(await saved({ text: REVISED_PRICE, quotationId: first.quotationId, requirement: meenaRequirement })).toMatchObject({
+      procurementId: first.procurementId,
+      quotationId: first.quotationId,
+      action: "updated",
+    });
   });
 });
 
