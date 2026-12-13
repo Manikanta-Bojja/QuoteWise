@@ -18,7 +18,8 @@
     "test:live:smoke": "vitest run tests/live/smoke.live.test.ts",
     "test:live:six": "vitest run tests/live/six-suppliers.live.test.ts",
     "test:live:cases": "vitest run tests/live/cases.live.test.ts",
-    "demo": "tsx scripts/demo-pipeline.ts"
+    "demo": "tsx scripts/demo-pipeline.ts",
+    "ingest-knowledge": "tsx scripts/ingest-knowledge.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.139",

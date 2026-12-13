@@ -1,5 +1,17 @@
 # QuoteWise Build Log
 
+## RAG subsystem (branch `feature/rag-subsystem`)
+
+Independent procurement knowledge retrieval. Does **not** change extraction, schema, landed-cost or comparison.
+
+- Curated markdown under `agent/knowledge/` with source frontmatter (FEFCO/ISO/BIS, CGST Act, Incoterms 2020, Indian Contract Act, MSMED Act s.15, GeM/GSTIN).
+- `agent/lib/rag/`: load → heading chunk → embeddings → in-memory vectors → hybrid retrieve (cosine + lexical) with excerpt + URL on every hit.
+- Default embedder is local feature hashing (no extra dependency, `npm test` stays offline). Optional Google `gemini-embedding-001` via `QUOTEWISE_RAG_EMBEDDINGS=google`.
+- Eve tool `lookup_procurement_knowledge` is a thin wrapper, same pattern as the other tools.
+- Tests in `tests/rag/` (sample questions + fixture document + boundary check that RAG does not import `lib/quote`).
+- Docs: [docs/RAG.md](docs/RAG.md).
+
+
 ## What we are building
 
 QuoteWise is an [eve](https://eve.dev) agent for the hackathon problem "The Quote Chaos Agent". It takes messy supplier quotes (WhatsApp text, email, PDF, handwritten photo, Hinglish voice note, formal quotation) and turns them into a buying decision a small-business buyer can trust.
@@ -25,7 +37,7 @@ Judged on usefulness, judgement, fit of eve features, creativity, and README cla
 - Channel: default `eve` channel with `localDev()` auth (open on localhost only).
 - Runtime: Node >= 24 (scaffold said 26.x; relaxed to `>=24` because the local machine runs 24.14.1 and eve requires >=24).
 - Planned eve features (not built): tools for deterministic maths, a skill for procurement red flags, human-in-the-loop approval for outgoing messages, a schedule for follow-ups, evals to prove the comparison is right. We will only add what fits the problem.
-- No database, RAG, OCR, or frontend. Out of scope for this phase.
+- No database, OCR, or frontend in the quote pipeline. RAG was added later as `agent/lib/rag/` (in-memory vectors, not an external DB).
 - Money maths lives in plain TypeScript under `agent/lib/` (eve's place for agent-only helpers), independent of the LLM. The eve tool is a thin wrapper, so the same code is unit-tested directly.
 - Tests: Vitest (resolves the project's bundler-style imports without extra config).
 - Extraction calls the model from code with the AI SDK (`generateText` + `Output.object`), the same pattern eve's docs use for voice-note transcription; it uses the agent's model and credentials. A deterministic validation layer sits after the model, so "never guess" is enforced by code, not only by the prompt.
