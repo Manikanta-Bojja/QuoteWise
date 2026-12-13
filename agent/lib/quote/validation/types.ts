@@ -19,6 +19,8 @@ export type ValidationIssueCode =
   | "AMBIGUITY_NOT_IN_TEXT"
   | "CONFLICT_NOT_IN_TEXT"
   | "SUPPLIER_NAME_NOT_IN_TEXT"
+  // A revision's "replaces the earlier quote" or "withdrawn" words, not found in the message.
+  | "REVISION_WORDS_NOT_IN_TEXT"
   // Raised while mapping the flat model output to the domain schema (rule "mapping").
   | "MODEL_VALUE_MISSING"
   | "MODEL_VALUE_WITHOUT_STATUS"

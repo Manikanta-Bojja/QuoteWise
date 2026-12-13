@@ -164,5 +164,7 @@ export function toModelQuote(q: QuotationFields): ModelQuote {
     })),
     unclear: q.ambiguities.map((a) => ({ field: a.field, kind: a.kind, words: a.wording, question: a.question })),
     conflicts: q.conflicts.map((c) => ({ field: c.field, statements: c.statements, question: c.question })),
+    replacement_words: "",
+    withdrawn: [],
   };
 }

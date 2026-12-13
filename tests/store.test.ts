@@ -60,10 +60,12 @@ const rows = (sql: string, ...args: (string | number)[]) => store.db.prepare(sql
 const sharmaId = (saved: StoredQuotation[]) => saved.find((r) => r.supplier.name === "Sharma Traders")!.id;
 
 describe("schema and migrations", () => {
-  it("creates every table and records version 1 once", () => {
+  it("creates every table and records each version once", () => {
     const tables = rows("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").map((r) => r.name);
-    expect(tables).toEqual(expect.arrayContaining(["schema_migrations", "suppliers", "quotations", "quotation_facts", "quotation_offers", "quotation_notes"]));
-    expect(rows("SELECT version FROM schema_migrations")).toEqual([{ version: 1 }]);
+    expect(tables).toEqual(
+      expect.arrayContaining(["schema_migrations", "suppliers", "quotations", "quotation_facts", "quotation_offers", "quotation_notes", "supplier_contacts", "procurements", "quotation_messages"]),
+    );
+    expect(rows("SELECT version FROM schema_migrations ORDER BY version")).toEqual([{ version: 1 }, { version: 2 }]);
     expect(migrate(store.db)).toEqual([]); // already applied: nothing reruns
   });
 
@@ -75,8 +77,8 @@ describe("schema and migrations", () => {
 
   it("a failed migration leaves nothing behind", () => {
     const db = new DatabaseSync(":memory:");
-    expect(() => migrate(db, [...MIGRATIONS, { version: 2, name: "broken", sql: "CREATE TABLE t2 (a); SELECT * FROM missing_table;" }])).toThrow();
-    expect(db.prepare("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }]);
+    expect(() => migrate(db, [...MIGRATIONS, { version: 3, name: "broken", sql: "CREATE TABLE t2 (a); SELECT * FROM missing_table;" }])).toThrow();
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }]);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 't2'").all()).toEqual([]);
     db.close();
   });
@@ -279,19 +281,26 @@ describe("failures, updates and listing", () => {
     expect(() => store.update(12345, challengeQuotes[0]!)).toThrow(/No stored quotation/);
   });
 
-  it("supplier identity ignores case and spacing; list filters by supplier, status and latest", () => {
-    saveFixtures();
+  it("a name is never an identity: a name-only save makes a new provisional supplier; supplierId reuses one; list filters", () => {
+    const saved = saveFixtures();
     const kaveri = challengeQuotes[0]!;
-    const revised = store.save({ sourceText: "revised quote", supplierName: "  kaveri   PACKWELL " }, { ok: true, quotation: kaveri, issues: [] });
+    const kaveriId = saved.find((r) => r.supplier.name === "Kaveri Packwell")!.supplier.id;
+    const sameName = store.save({ sourceText: "another quote", supplierName: "  kaveri   PACKWELL " }, { ok: true, quotation: kaveri, issues: [] });
+    const sameSupplier = store.save({ sourceText: "revised quote", supplierId: kaveriId }, { ok: true, quotation: kaveri, issues: [] });
     store.save({ sourceText: "garbled", supplierName: "Unknown Sender" }, { ok: false, stage: "unparseable_output", message: "bad", rawText: "garbled" });
-    expect(revised.supplier.name).toBe("Kaveri Packwell");
-    expect(rows("SELECT COUNT(*) AS n FROM suppliers")).toEqual([{ n: 7 }]);
-    expect(store.list({ supplier: "KAVERI packwell" }).map((r) => r.sourceText)).toEqual([textOf("Kaveri Packwell").text, "revised quote"]);
+    expect(sameName.supplier.id).not.toBe(kaveriId);
+    expect(store.getSupplier(sameName.supplier.id)).toMatchObject({ name: "kaveri   PACKWELL", provisional: true });
+    expect(sameSupplier.supplier).toEqual({ id: kaveriId, name: "Kaveri Packwell" });
+    expect(rows("SELECT COUNT(*) AS n FROM suppliers")).toEqual([{ n: 8 }]);
+    expect(store.list({ supplier: "KAVERI packwell" }).map((r) => r.sourceText)).toEqual([textOf("Kaveri Packwell").text, "another quote", "revised quote"]);
+    expect(store.list({ supplierId: kaveriId }).map((r) => r.sourceText)).toEqual([textOf("Kaveri Packwell").text, "revised quote"]);
     expect(store.list({ status: "failed" }).map((r) => r.supplier.name)).toEqual(["Unknown Sender"]);
     const latest = store.list({ latestPerSupplier: true });
-    expect(latest).toHaveLength(7);
-    expect(latest.find((r) => r.supplier.name === "Kaveri Packwell")!.id).toBe(revised.id);
+    expect(latest).toHaveLength(8);
+    expect(latest.find((r) => r.supplier.id === kaveriId)!.id).toBe(sameSupplier.id);
     expect(store.get(99999)).toBeUndefined();
+    // Every save is also a message in the history.
+    expect(store.messages()).toHaveLength(9);
   });
 
   it("a failed extraction with no supplier name is refused", () => {

@@ -19,6 +19,13 @@ import { z } from "zod";
 export const modelStatusSchema = z.enum(["stated", "approx", "interpreted", "missing"]);
 export type ModelStatus = z.infer<typeof modelStatusSchema>;
 
+/** Terms a revision can withdraw. `offers`: the alternative offers. */
+export const WITHDRAWABLE_FIELDS = ["price", "gst", "freight", "moq", "delivery", "payment", "validity", "ply", "size", "qty", "offers"] as const;
+export type WithdrawableField = (typeof WITHDRAWABLE_FIELDS)[number];
+
+/** Keys added after the first live runs. Absent in a reply: "none", silently, and not counted as replaced. */
+export const OPTIONAL_KEYS = new Set(["replacement_words", "withdrawn"]);
+
 const num = (d: string) => z.number().nullable().describe(`${d}; null if not stated`);
 const status = modelStatusSchema;
 const src = z.string().describe('supplier\'s exact words, verbatim; "" if missing');
@@ -81,6 +88,20 @@ export const modelQuoteSchema = z.object({
       }),
     )
     .describe("statements in the quote that contradict each other"),
+  // Revisions of an earlier quotation. Optional: older replies without them are read as "none".
+  replacement_words: z
+    .string()
+    .optional()
+    .describe('only if this message says it replaces or cancels the earlier quotation as a whole: those exact words; else ""'),
+  withdrawn: z
+    .array(
+      z.object({
+        field: z.enum(WITHDRAWABLE_FIELDS),
+        words: z.string().describe("supplier's exact words withdrawing it or making it unclear"),
+      }),
+    )
+    .optional()
+    .describe("earlier terms this message withdraws or makes unclear; [] if none"),
 });
 
 export type ModelQuote = z.infer<typeof modelQuoteSchema>;
@@ -96,6 +117,10 @@ export function modelKeyList(): string {
 }
 
 function describeType(s: z.ZodType): string {
+  if (s instanceof z.ZodOptional) {
+    const inner = s.unwrap() as z.ZodType;
+    return describeType(s.description ? inner.describe(s.description) : inner);
+  }
   const d = s.description ? ` (${s.description})` : "";
   if (s instanceof z.ZodEnum) return `${s.options.map((o) => `"${o}"`).join(" | ")}${d}`;
   if (s instanceof z.ZodNullable) return `number or null${d}`;
@@ -249,7 +274,8 @@ export function prepareModelReply(raw: unknown): PreparedReply {
   }
 
   const out: Record<string, unknown> = {};
-  for (const [key, schema] of Object.entries(SHAPE)) {
+  for (const [key, declared] of Object.entries(SHAPE)) {
+    const schema = declared instanceof z.ZodOptional ? (declared.unwrap() as z.ZodType) : declared;
     let v = input[key];
     if (schema instanceof z.ZodNullable && typeof v === "string") {
       const fixed = readNumberText(key, v);
@@ -273,6 +299,10 @@ export function prepareModelReply(raw: unknown): PreparedReply {
         if (kept.length < v.length) fixes.push({ key, message: `dropped ${v.length - kept.length} malformed item(s): ${JSON.stringify(v.filter((i) => !kept.includes(i)))}` });
         v = kept;
       }
+    }
+    if (v === undefined && OPTIONAL_KEYS.has(key)) {
+      out[key] = notStated(schema);
+      continue;
     }
     if (!schema.safeParse(v).success) {
       const fallback = notStated(schema);

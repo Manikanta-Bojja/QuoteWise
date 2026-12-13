@@ -63,16 +63,21 @@ afterAll(() => {
 type Value<F extends (...a: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, AsyncIterable<unknown>>;
 const extract = async (input: Parameters<typeof extractTool.execute>[0]) => (await extractTool.execute(input, ctx)) as Value<typeof extractTool.execute>;
 const compare = async (input: Parameters<typeof compareTool.execute>[0]) => (await compareTool.execute(input, ctx)) as Value<typeof compareTool.execute>;
-const ok = <T extends { status: string }>(r: T) => {
-  if (r.status !== "extracted") throw new Error(`expected extracted, got ${JSON.stringify(r)}`);
+const ok = <T,>(r: T) => {
+  if ((r as { status?: string }).status !== "extracted") throw new Error(`expected extracted, got ${JSON.stringify(r)}`);
   return r as Extract<T, { status: "extracted" }>;
+};
+/** A saved result (not a request for identity clarification). */
+const saved = <T,>(r: T) => {
+  if ((r as { saved?: boolean }).saved !== true) throw new Error(`expected a saved result, got ${JSON.stringify(r)}`);
+  return r as Extract<T, { saved: true }>;
 };
 /** Extract the six challenge quotes through the tool, one model request each. */
 async function extractSix() {
   const out = [];
   for (const t of challengeQuoteTexts) {
     replies.push(faithfulReply(t.supplierName));
-    out.push(await extract({ text: t.text, supplierName: t.supplierName, channel: t.channel }));
+    out.push(saved(await extract({ text: t.text, supplierName: t.supplierName, channel: t.channel })));
   }
   return out;
 }
@@ -116,7 +121,7 @@ describe("extract_quotation saves", () => {
   it("a failed extraction is saved as failed, with its text and reason, and the id reads it back", async () => {
     replies.push("this is not json");
     const t = challengeQuoteTexts.find((x) => x.supplierName === "Nilgiri Boxes")!;
-    const r = await extract({ text: t.text, supplierName: t.supplierName });
+    const r = saved(await extract({ text: t.text, supplierName: t.supplierName }));
     expect(requests).toBe(1);
     expect(r).toMatchObject({ saved: true, status: "failed", supplier: "Nilgiri Boxes", failure: { stage: "unparseable_output" } });
     expect(withStore((s) => s.get(r.quotationId))).toMatchObject({ status: "failed", sourceText: t.text, failure: { stage: "unparseable_output", modelOutput: "this is not json" } });
@@ -124,7 +129,7 @@ describe("extract_quotation saves", () => {
 
   it("a failed extraction with no supplier name is saved under an 'Unnamed quote' label, not an invented name", async () => {
     replies.push("not json either");
-    const r = await extract({ text: "kuch bhi" });
+    const r = saved(await extract({ text: "kuch bhi" }));
     expect(r).toMatchObject({ saved: true, status: "failed" });
     expect(r.supplier).toMatch(/^Unnamed quote \d{4}-/);
     expect(requests).toBe(1);
@@ -174,14 +179,16 @@ describe("compare_suppliers reads the database", () => {
     expect(big.rows).not.toEqual(small.rows);
   });
 
-  it("uses each supplier's latest saved quote, includes failed ones, and filters by name", async () => {
-    await extractSix();
+  it("uses each supplier's effective quote (a failed revision does not replace it), and filters by name", async () => {
+    const six = await extractSix();
+    const kaveri = six.find((r) => r.supplier === "Kaveri Packwell")!;
     replies.push("garbled");
-    await extract({ text: "revised but garbled", supplierName: "kaveri packwell" });
+    const revision = await extract({ text: "revised but garbled", supplierName: "kaveri packwell", supplierId: kaveri.supplierId });
+    expect(revision).toMatchObject({ action: "not_applied", quotationId: kaveri.quotationId, status: "extracted", messageFailure: { stage: "unparseable_output" } });
     const all = await compare({ requirement: meenaRequirement });
     if (!("rows" in all)) throw new Error("expected a comparison");
     expect(all.compared).toBe(6);
-    expect(all.rows.find((r) => r.supplier === "Kaveri Packwell")).toMatchObject({ group: "failed" });
+    expect(all.rows.find((r) => r.supplier === "Kaveri Packwell")).not.toMatchObject({ group: "failed" });
     const some = await compare({ requirement: meenaRequirement, suppliers: ["Om Cartons", "OM CARTONS", "Nobody Ltd"] });
     if (!("rows" in some)) throw new Error("expected a comparison");
     expect(some.compared).toBe(1);

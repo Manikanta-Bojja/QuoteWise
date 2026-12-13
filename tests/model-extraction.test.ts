@@ -40,9 +40,9 @@ describe("flat model-facing schema", () => {
   const json = z.toJSONSchema(modelQuoteSchema) as { properties: Record<string, Record<string, unknown>> };
   const props = Object.entries(json.properties);
 
-  it("is one level deep: only the two note lists and the offer list hold (flat) objects", () => {
+  it("is one level deep: only the two note lists, the offer list and the withdrawn list hold (flat) objects", () => {
     const nested = props.filter(([, p]) => p.type === "object" || (p.type === "array" && (p.items as { type?: string }).type === "object"));
-    expect(nested.map(([k]) => k).sort()).toEqual(["conflicts", "other_offers", "unclear"]);
+    expect(nested.map(([k]) => k).sort()).toEqual(["conflicts", "other_offers", "unclear", "withdrawn"]);
     const offer = (json.properties.other_offers!.items as { properties: Record<string, { type?: unknown }> }).properties;
     for (const [k, v] of Object.entries(offer)) expect(JSON.stringify(v.type), k).not.toContain("object");
   });

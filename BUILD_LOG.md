@@ -68,12 +68,15 @@ chaos_agent/
     lib/quote/clarify.ts           per-supplier clarification questions
     lib/quote/compare.ts           supplier comparison (known / estimated / unknown)
     lib/quote/analyse.ts           pipeline: extract → validate → cost → questions → compare
-    lib/store/                     SQLite storage only (node:sqlite): migrations, save/get/list/update
+    lib/store/                     SQLite storage only (node:sqlite): migrations, suppliers, procurements, effective quotations, message history
+    lib/store/identity.ts          which supplier sent a message: GSTIN > verified phone/email > address + name > explicit id; never a name alone
+    lib/quote/merge-update.ts      a revision merged into the effective quotation (partial updates, withdrawals, replacement)
     lib/saved-analysis.ts          bridge: extractAndSave; analyse/compare saved quotes (no model); tool views
     lib/extraction-log.ts          JSONL request log of extraction model calls (.quotewise/logs/)
+    lib/extract-once.ts            one supplier message → identity, procurement, duplicates, extraction, create / update / not applied
     tools/calculate_landed_cost.ts eve tool wrapping the calculator
-    tools/extract_quotation.ts     eve tool: extract one quote and save it (failures too)
-    tools/compare_suppliers.ts     eve tool: compare the latest saved quotes (no model call)
+    tools/extract_quotation.ts     eve tool: one supplier message → new quotation or in-place revision, with history
+    tools/compare_suppliers.ts     eve tool: compare the effective quotations, optionally of one procurement (no model call)
     tools/web_search.ts            disableTool(): removes eve's built-in web_search (Gemma rejects Google Search)
   scripts/
     demo-pipeline.ts               end-to-end demo on the six quotes (scripted or --live)
@@ -108,6 +111,8 @@ chaos_agent/
     store.test.ts                     SQLite round trips, projections, updates, comparison from the database
     eve-tools.test.ts                 the eve tools on SQLite, fetch stubbed and counted
     extraction-log.test.ts            extraction request logs, network blocked
+    duplicate-extraction.test.ts      duplicate protection, incl. the live Kaveri incident replayed; network blocked
+    supplier-identity.test.ts         identity, revisions, history, procurements, migration (the 14 milestone scenarios); network blocked
     live/.results/                    saved live outputs (gitignored)
   AGENTS.md / CLAUDE.md            eve-provided guidance for coding agents
   BUILD_LOG.md                     this file
@@ -145,12 +150,12 @@ Scripted and mocked checks replace the model or the network. They show that the 
 
 | What | Scripted / mocked | Live (real Gemma) |
 | --- | --- | --- |
-| Calculator, validation, questions, comparison | `npm test` 283/283 | n/a (no model involved) |
+| Calculator, validation, questions, comparison | `npm test` 310/310 | n/a (no model involved) |
 | Extraction with the flat schema, original key names | yes | **1 short Hinglish quote passed** (smoke run 1, 2026-12-12) |
-| Extraction with the current keys and the price model (`price_condition`, object `other_offers`) | yes | **not verified**: smoke 2 got a 503, smoke 3 got no answer in 300 s, the Sharma check got a 503 |
+| Extraction with the current keys and the price model (`price_condition`, object `other_offers`) | yes | **not verified**: smoke 2 got a 503, smoke 3 got no answer in 300 s, the Sharma check got a 503. The unplanned live run of 2026-12-13 (see "Incident") had 2 replies parse (smoke, case `gst-alag`); not reviewed, so not counted |
 | Six challenge quotes | yes (faithful scripted replies) | **never passed**. Run 1: five replies, all rejected by the then-strict checks; Nilgiri had a headers timeout. Run 2: interrupted. Those five replies now pass locally as offline replays (`live-replies.test.ts`), which is not a new live run |
 | SQLite storage, saved comparison | yes (`store.test.ts`) | n/a (no model involved) |
-| eve tools (`extract_quotation` saves, `compare_suppliers` reads) | yes, called directly with `fetch` stubbed (`eve-tools.test.ts`, `demo:saved`) | **not verified**: no live eve conversation has used the tools |
+| eve tools (`extract_quotation` saves, `compare_suppliers` reads) | yes, called directly with `fetch` stubbed (`eve-tools.test.ts`, `demo:saved`) | **one live run** (eve session 24464): first call timed out (record 2), the model's own second call extracted Kaveri in 13.9 s (record 3). Duplicate protection since then: mocked only |
 | Agent follows `instructions.md` | no test | **not verified** |
 
 ## What is currently working
@@ -176,6 +181,13 @@ Scripted and mocked checks replace the model or the network. They show that the 
 - Price model (no API calls made): a price's amount and basis are now independent facts. An unknown basis is never treated as per piece and blocks costing with a question. Alternative offers are structured (words, condition, own price) and never costed. `npm test` 233/233 (10 files). Typecheck clean. The Sharma fixture's ground truth changed: ₹12 confirmed, basis unknown, so it is no longer costed.
 - Live Sharma check of the price model (2026-12-13): ONE request; Google answered 503 "high demand" after 0.9 s. Not retried. No model output, so the new prompt and flat schema are still **unverified live**.
 - Database persistence (2026-12-13; no API calls): SQLite through `node:sqlite`, a storage module kept apart from the calculator and the eve tools, and comparison rerun from stored quotations without a model. `npm test` 258/258 (12 files). Typecheck clean. `eve build` OK.
+- Supplier identity and revised quotations (2026-12-13; mocked only, no API calls):
+  - Suppliers are identified by GSTIN, then a verified phone or email, then a verified address with the name, then an explicit supplier or quotation id. A name alone never merges; an ambiguous identity asks the buyer.
+  - Each supplier has one effective quotation per procurement (buying need). A revision updates it in place, changing only what it states; a failed revision never replaces it.
+  - Every message is kept in an append-only history.
+  - Schema migration 2 keeps every record and id.
+  - `npm test` 310/310 (17 files). Typecheck clean. `eve build` OK. `npm run demo:saved` OK.
+- Duplicate protection for `extract_quotation` (2026-12-13; mocked only): an identical quote that is being extracted, was handled in the same eve turn, or was extracted in the last 15 minutes is not extracted again; the call returns `duplicate: true` and the original quotation id. `npm test` 296/296 (16 files). Typecheck clean. `eve build` OK.
 - Extraction request logs (2026-12-13; no API calls): `extract_quotation` writes one JSONL line per model attempt event (started / response / error / timeout) and links the extraction to its saved quotation id, under `.quotewise/logs/`. No keys, prompts, quote text or replies are logged. `npm test` 283/283 (15 files). Typecheck clean. `eve build` OK.
 - eve `web_search` disabled (2026-12-13; no API calls): Gemma rejected the Google Search tool eve attached to every step, costing one rejected call per step. Only that tool is removed; 9 tools remain, including the three QuoteWise tools. eve's own model retries (up to 5 attempts on a 503) cannot be bounded through public configuration. `npm test` 269/269, typecheck clean, `eve build` OK.
 - eve tools on the database (2026-12-13; no API calls): `extract_quotation` extracts and saves, failures included; `compare_suppliers` compares saved quotations with no model call; agent instructions rewritten. `npm test` 268/268 (13 files). Typecheck clean. `eve build` OK. `npm run demo:saved` makes 6 model requests to extract and 0 to compare.
@@ -982,4 +994,278 @@ At 1,000 boxes, Om drops to incomplete, because its lump sum covers 500 and is n
 - **Not yet seen live:** the first real eve extraction will show whether the Google provider surfaces 503 / network details as expected. The mocks follow the provider's real error path.
 - Logs are never rotated or deleted (one file per UTC day).
 - A slow response still looks like a hang until the timeout, because the call doesn't stream. The log now shows exactly when each attempt started and ended.
+
+### Why eve called `extract_quotation` twice (2026-12-13; read-only, no API calls)
+
+- **What happened:** the first successful live eve extraction was eve session 24464, `turn_0`, with Kaveri Packwell.
+  - Call 1 (`call_2726…`) timed out after 240 s and saved failed record 2.
+  - Call 2 (`call_1013…`) made a fresh extraction in 13.9 s and saved record 3.
+  - The buyer never asked for a retry.
+- **Evidence:** eve's OpenTelemetry trace (`.eve/traces/v1/9e053d4b…`), `.quotewise/logs/extraction-2026-12-13.jsonl`, and SQLite opened read-only and immutable, which left no sidecar files and the hash unchanged.
+  - **Step 0:** the model reply ends in a tool call (`finish_reason: tool-calls`), then call 1 runs 08:32:50–08:36:50.
+  - **Step 1:** a new model reply (6.2 s, `tool-calls`), then call 2 runs 08:36:56–08:37:10.
+  - **Step 2:** the model writes the summary (`stop`).
+- **Root cause: the model chose to call again.**
+  - Every step has `agent.step.attempt = 0`, so eve did not re-run a step.
+  - The two calls have different call ids, with a model reply between them.
+  - The tool returned normally instead of throwing, so the harness had nothing to retry.
+  - Our code never retries a timeout, and each call made exactly one Google request.
+  - Both calls had identical arguments.
+  - The model's reasoning at step 1 quotes the "offer to try again only if the buyer asks" instruction, then decides to retry anyway.
+- **Lesson:** a prompt line is not enough. Duplicate protection has to be in the tool.
+
+### Duplicate protection for `extract_quotation` (2026-12-13; mocked, no API calls planned)
+
+**Rules** (`agent/lib/extract-once.ts`, `extractOnce`). These are checked before any model call. "The same quote" means:
+- the same message text, ignoring surrounding whitespace;
+- the same supplier, ignoring case and spacing. When no supplier name is given, the text alone is matched.
+
+| # | Rule | Reason code | What happens |
+| --- | --- | --- | --- |
+| 1 | The same quote is being extracted right now | `in_progress` | Waits and shares the original's result (success or failure). No second request, no second record. |
+| 2 | The same quote was already handled in this eve turn (same eve `session.id` + `turn.id`), whatever the outcome | `same_turn` | Returns that record. **A failure is never retried automatically within a turn.** This is the Kaveri incident. |
+| 3 | The same quote was extracted successfully in the last 15 minutes | `recently_saved` | Returns that record. |
+| - | Anything else | none | A fresh extraction, saved as a new record |
+
+"Anything else" includes:
+- corrected or new text (any change);
+- the same text from another named supplier;
+- a retry the buyer asks for in a later turn;
+- a failed quote outside an eve turn;
+- a success older than 15 minutes.
+
+**Behaviour:**
+- **A duplicate is final.** It makes no model request and saves nothing. The tool returns the original record's normal view, plus:
+  - `duplicate: true`;
+  - `originalQuotationId`;
+  - `duplicateReason`;
+  - a `note`. For a failure, the note says to report it and to try again only if the buyer asks in a new message.
+- Fresh results now carry `duplicate: false`.
+- **Costs are always recalculated** for the requirement passed in the current call, so a reused extraction gets the current requirement's landed cost and questions.
+- **Records are never overwritten or deleted.** Every fresh attempt, failed ones included, is a new row. The extraction code, retry policy, 240 s timeout, schema, pricing model and model are unchanged.
+- **Logging:** a duplicate writes one `duplicate_reused` line (quotation id, status, failure stage, reason) and no request events.
+- **Instructions:** `instructions.md` has one added line: a `duplicate: true` result is final.
+
+**Where the state lives:**
+- Rules 1 and 2 use process memory: the in-flight calls, and up to 1,000 (turn, quote) → quotation id entries.
+- Each key includes the database path, and a remembered record must still match the text and supplier, so one database can never answer for another.
+- Rule 3 reads the database.
+- **Limitation:** rules 1 and 2 cover one running agent process (`eve dev`, or one server). Several instances sharing one database would be protected only by rule 3. Doing better would need the eve turn stored per record, which is a schema change that was not made.
+
+**Tests:** `tests/duplicate-extraction.test.ts`, 13 tests, network blocked.
+
+The Kaveri incident replayed with the same arguments, session and turn:
+- Call 1 hangs, and the 240 s timeout fires on a fake clock. Record 1 is saved as failed.
+- Call 2 has a new call id and the same turn. It makes **0 requests** and returns `duplicate: true` for record 1, with reason `same_turn` and the timeout message. Only one record exists.
+- The log reads started, timeout, saved, `duplicate_reused`.
+
+The other tests:
+- an explicit retry in a later turn makes 1 request and creates new record 2; failed record 1 is unchanged (deep-equal);
+- a failure outside an eve turn can be retried;
+- concurrent identical calls, success: 1 request, 1 record; the waiting call gets an identical view plus `duplicate: true` and `in_progress`;
+- concurrent identical calls, failure: 1 request, and the waiting call is not re-extracted;
+- concurrent different quotes are not merged;
+- a recent success is reused in a later turn, in another session, with a respelled supplier name, and with no name and extra whitespace;
+- a changed requirement reuses the extraction, and the cost and questions equal a fresh calculation for the new requirement (and differ from the first);
+- the 15-minute window: reused just inside it, extracted afresh just outside it;
+- corrected text after a success, and after a failure, in the same turn is extracted afresh;
+- the same text under another supplier is a new quote;
+- the turn memory never crosses databases.
+
+**Results:**
+- `npm test`: 296/296 (16 files).
+- `npm run typecheck` clean, also with unused-code checks on.
+- `eve build` succeeds.
+- `npm run demo:saved`: 6 extraction requests, 0 for comparisons.
+- `git diff --check` clean.
+- The real `.quotewise/quotewise.db` (records 1–3) is unchanged: same hash, opened read-only.
+
+### Incident: an unplanned live test run (2026-12-13, about 09:34–09:38 UTC)
+
+**What happened:**
+- While checking this change, I (Claude) ran `npx vitest run` instead of `npm test`.
+- Unlike `npm test`, that command does not exclude `tests/live/`. So the live tests loaded the real key and called Google, against the standing "no Google API calls" rule.
+- I noticed after about 4 minutes and stopped the processes I had started.
+
+**Requests:** five live Gemma requests, read from the new raw files in `tests/live/.results/`. None was retried.
+
+| Test | Started (UTC) | Outcome |
+| --- | --- | --- |
+| smoke | 09:34:12 | reply after 159 s |
+| Sharma | 09:34:12 | 503 high demand |
+| six-suppliers, Kaveri | 09:34:12 | no answer before the stop |
+| case `gst-alag` | 09:34:14 | reply after 67 s |
+| case `agar-1000` | 09:35:22 | no answer before the stop |
+
+**What it changed:**
+- `tests/live/.results/smoke.json`, `sharma.json` and `case-gst-alag.json` were overwritten with this run's results. The folder is gitignored and local; the earlier raw `.jsonl` files are kept.
+- The real database and the real `.quotewise/logs` were not touched.
+- These results were not reviewed and are not counted as verification.
+
+**Prevention:** run the suite only with `npm test`, or with explicit offline test files.
+
+### Supplier identity and revised quotations (2026-12-13; mocked only, no API calls)
+
+**Goal:**
+- A supplier is a business, not a name.
+- A revision updates that supplier's quotation for the same buying need instead of adding another.
+- Every message stays on record.
+
+**Migration 2** (`agent/lib/store/database.ts`). It is applied automatically when a database is opened, in one transaction. Existing files open as before.
+
+| Change | What it does |
+| --- | --- |
+| `suppliers` rebuilt | The UNIQUE `name_key` constraint is dropped, so two businesses can share a name. New columns `gstin` (UNIQUE), `address` and `address_key`. Ids, names and created times are copied unchanged. |
+| `supplier_contacts` (new) | Verified phone numbers and email addresses; each has one owner. |
+| `procurements` (new) | One buying need: `requirement_json` and a canonical `requirement_key`. |
+| `quotations.procurement_id` (new column) | NULL for legacy rows, which become a context of their own. Indexed for the effective lookup. |
+| `quotation_messages` (new) | An append-only history of every incoming message. Triggers reject `UPDATE` and `DELETE`. |
+| `effective_quotations` (new view) | Each supplier's latest extracted quotation per procurement. |
+
+Each history row holds:
+- the supplier, procurement and quotation;
+- the original text, channel and received time;
+- the outcome: extracted or failed, with the stage and message;
+- the message's own extraction, before merging, and its issues;
+- the action: `created`, `updated`, `replaced`, `unchanged` or `not_applied`;
+- what changed or was withdrawn;
+- the eve session, turn and call ids.
+
+The migration also back-fills the history: each existing quotation becomes one `created` message, marked `legacy`, received at its `created_at`.
+
+How the table rebuild is made safe:
+- A migration can be marked `rebuildsTables`. SQLite then switches foreign keys off around its transaction, which is its documented rebuild procedure.
+- `PRAGMA foreign_key_check` must come back clean before the migration commits.
+- Nested store operations now use savepoints, so one message is a single transaction.
+
+**Legacy data:**
+- Every quotation, id, text and timestamp is kept. Nothing is deleted or rewritten.
+- Each legacy supplier keeps its id and becomes provisional: no GSTIN, contact or address.
+- Legacy suppliers are never merged. Version 1 had already grouped messages by name: that grouping is kept, but not repeated for new messages.
+- For example, on the real database Kaveri's records 1 and 2 (failed) and 3 (extracted) stay as they are. Record 3 becomes Kaveri's effective quotation in the "no procurement" context.
+- A later name-only message from "Kaveri Packwell" asks which supplier it is, because the name alone does not identify it.
+
+**How a supplier is matched** (`agent/lib/store/identity.ts`; read-only, never writes):
+1. **GSTIN.** The format and check character are verified. It is given, or found exactly once in the quote text.
+2. **Verified phone or email.** These are tool inputs from the channel or the buyer, never read from the quote text. A phone is compared on its last 10 digits; an email in lower case.
+3. **Verified address together with the name.**
+4. **Explicit reference.** A `supplierId` or `quotationId` from an earlier result, or `newSupplier: true` (the buyer confirmed it is a different business).
+
+The outcomes:
+- **existing:** one supplier, and nothing points elsewhere. Identifiers it did not have yet are added, never replaced.
+- **new:** a new supplier. It is provisional when it has no identifiers.
+- **ambiguous:** same-named suppliers that the evidence neither confirms nor rules out.
+- **conflict:** for example, a GSTIN belongs to one supplier and the phone to another.
+- **invalid:** for example, a bad GSTIN or an unknown id.
+
+What rules a supplier out, and what doesn't:
+- A different GSTIN or a different verified address rules a same-named supplier out, so the message makes a new supplier.
+- A different phone number does not rule it out, because a business can have several numbers. The tool asks instead.
+
+On ambiguous, conflict or invalid, nothing is extracted or saved. The tool returns `needsClarification` with the candidates (ids, GSTIN, contacts, address, latest quotation). If the sender was only found to be ambiguous after reading the quote (no name given), the extraction is kept in memory for 15 minutes, so the follow-up call does not read it again.
+
+**Procurement:**
+- An explicit `procurementId` is used as given.
+- Otherwise, a referenced quotation's procurement is used.
+- Otherwise, a requirement reuses the latest procurement with exactly that requirement, or creates one.
+- With none of these, the quotation has no procurement.
+- A new requirement is a new procurement, so its quotes never overwrite older ones.
+- With no requirement passed, costs use the procurement's requirement.
+
+**Revisions** (`agent/lib/quote/merge-update.ts`, pure). The message is extracted on its own. In it, "unknown" means not addressed, never removed.
+- **Stated facts:** a fact the revision states replaces the old one, with the revision's words as evidence. Restating the same value keeps the original evidence, except that an estimate now confirmed becomes confirmed.
+- **Unmentioned facts:** these keep their value, status and original evidence.
+- **The price is one unit:** a new figure or basis replaces the whole price. An old unit is never attached to a new figure, so "Ab ₹12 final" leaves the unit unknown.
+- **Withdrawn or unclear terms:** a fact the revision withdraws becomes unknown, with a note quoting the supplier's words. "Withdraws" means either a checked `withdrawn` entry, or the revision's own conflict or vague wording about that fact without a new value ("GST ka dekh lenge").
+- **Replacement as a whole:** when the message says it replaces the earlier quote (`replacement_words`, checked against the text), nothing carries over.
+- **Lists:** offers, inclusions and open questions are kept, and new ones added. An offers withdrawal clears the old offers. Old ambiguities and conflicts about a changed or withdrawn fact are dropped; the rest are kept.
+
+The extraction extension is the smallest one needed:
+- The flat model schema gains two **optional** keys: `replacement_words` (a string) and `withdrawn` (`[{field, words}]`, over a fixed field list). The prompt gains one paragraph about them.
+- A reply without these keys means "none", silently, so older replies and every saved live reply parse as before.
+- Their words must appear in the message (issue `REVISION_WORDS_NOT_IN_TEXT`). Otherwise they are ignored.
+- They travel as `revision` on a successful extraction result. They are not part of the quotation or pricing schema.
+
+**Flow** (`agent/lib/extract-once.ts`, used by `extract_quotation`):
+1. Identity and procurement (read-only).
+2. Duplicates.
+3. Extraction, with the retry policy and 240 s timeout unchanged.
+4. One transaction:
+   - no effective quotation for (supplier, procurement): a new quotation. A failed first attempt is still saved as a failed quotation, as before.
+   - an effective quotation, and the extraction succeeded: it is merged in place. The id stays, the revision goes up by one, and the projections are rewritten.
+   - an effective quotation, and the extraction failed: the message is stored as `not_applied`, and the quotation is untouched.
+
+**Duplicate protection, now keyed on supplier identity:**
+- A message is the same if it has the same supplier id, or the same evidence for a supplier not saved yet, plus the same text.
+- In progress (in-flight): unchanged.
+- **Same turn and recently saved now read the message history** in SQLite, using the eve session, turn and call ids stored on each message. They therefore also hold across restarts; the earlier in-memory limit for same-turn now applies to in-flight only.
+- A name-only repeat of a message a candidate supplier already sent is still a duplicate.
+- A repeat carrying identifiers the candidate does not have is asked about, not folded in.
+- An explicit retry in a later turn, with `supplierId`, makes a new attempt.
+
+**Tools and agent:**
+- `extract_quotation`:
+  - new inputs: `supplierId`, `quotationId`, `newSupplier`, `supplierGstin`, `supplierPhone`, `supplierEmail`, `supplierAddress`, `procurementId`;
+  - returns `supplierId`, `provisionalSupplier`, `procurementId`, `messageId`, `action`, `update {changed, withdrawn}`, `messageFailure`, or `needsClarification` with candidates;
+  - the log lines carry the action and ids, plus a new `identity_unresolved` event.
+- `compare_suppliers`:
+  - compares effective quotations only. A supplier with only failed attempts is shown as failed;
+  - optional `procurementId`, `supplierIds`, and a requirement defaulting to the procurement's;
+  - same-named suppliers are labelled "Name (supplier N)".
+- `instructions.md`: reuse the `supplierId` and `procurementId`, never pick a candidate for the buyer, ask when identity is unclear, report the action, and compare effective quotations.
+
+**Tests:** `tests/supplier-identity.test.ts`, 14 tests through the real tools. The network is blocked and the replies are scripted.
+1. Same name with different GSTINs: two suppliers, and the comparison labels them apart.
+2. The same GSTIN (also in another case or spelling, and also found only in the quote text) resolves to the same supplier and updates in place.
+3. A phone in two formats matches; so does an email.
+4. A name alone: ambiguous, with 0 requests and nothing saved. Then `newSupplier` gives a separate supplier; two same-named suppliers are both offered; a GSTIN and a phone pointing at different suppliers is a conflict.
+5. A revised price updates the same id (revision 2, still one quotation), and costs follow the revision.
+6. A delivery-only update keeps the confirmed price and its evidence.
+7. A GST-only update: every other fact deep-equals the original, evidence included, and the facts table agrees.
+8. Changed and withdrawn terms:
+   - a withdrawal makes the fact unknown with the supplier's words in its note;
+   - vague wording withdraws GST;
+   - an invented withdrawal is ignored, and the message is `unchanged`;
+   - a replacement carries nothing over;
+   - a new figure with no unit never borrows the old one.
+9. Unparseable and HTTP 400 revisions are `not_applied`, the quotation deep-equals the one before, and both are in the history.
+10. The history holds four messages in order, with each message's own extraction and its changes. `UPDATE` and `DELETE` are refused.
+11. A new requirement gives a new procurement and a new quotation, and the old one is unchanged. The same requirement reuses its procurement and updates only its own quotation. Comparing by procurement uses only that procurement.
+12. Repeats by id, by GSTIN and by name only make 0 requests. Concurrent calls for a supplier not saved yet make one request and create one supplier.
+13. Same name and the same text with different GSTINs: not deduplicated (two requests). With an unknown phone it asks instead.
+14. A version-1 database file with legacy rows (Kaveri ids 1–3, Om id 7):
+    - opens at version 2, the foreign-key check is clean, and the ids, texts and statuses are unchanged;
+    - effective = 3, with four legacy history messages;
+    - the legacy suppliers are provisional, and a new same-named supplier is not merged with them;
+    - re-opening does nothing.
+
+**Existing tests updated for the new rules:**
+- `store.test.ts`: the migration versions; a name-only save now makes a new provisional supplier.
+- `eve-tools.test.ts`: a garbled revision is `not_applied`, and the comparison keeps the effective quote.
+- `duplicate-extraction.test.ts`: an explicit retry or a corrected quote passes `supplierId`; a corrected quote updates the same quotation; a re-sent message after the window is `unchanged`.
+- `model-extraction.test.ts`: `withdrawn` is the fourth list of flat objects.
+
+**Results:**
+- `npm test`: 310/310 (17 files).
+- `npm run typecheck` clean.
+- `eve build` succeeds.
+- `npm run demo:saved`: 6 extraction requests and 0 for comparisons, with the same comparison as before.
+- Only these four commands were run.
+- The real `.quotewise/quotewise.db` has not been opened: its hash is unchanged, and it is migrated the next time eve opens it.
+- `tests/live/.results/` is unchanged.
+
+**Limitations and open edge cases:**
+- **Live behaviour not seen yet:** whether Gemma fills `withdrawn` / `replacement_words` sensibly. The offline tests use scripted replies.
+- **Two kinds of revision look the same:** a revision that restates a full quote without saying it replaces the old one is merged, so terms it leaves out stay active.
+- **A name-only revision asks the buyer** unless the agent passes `supplierId` / `quotationId` (by design; it relies on the agent following the instructions).
+- **"Verified" is the caller's word:** the tool cannot check that a phone or address passed in is verified.
+- **A GSTIN in the quote text** is used only when exactly one valid GSTIN appears. A buyer's GSTIN alone in the text would be taken as the supplier's.
+- **Same requirement, same procurement:** identical requirements share a procurement. Two separate orders with exactly the same requirement need an explicit new `procurementId` flow, which is not built yet.
+- **Not attached later:** a quotation saved before any requirement (no procurement) is not attached to a procurement later.
+- **Duplicates across procurements:** a duplicate of a message saved for another procurement returns that original (and its procurement), as the duplicate rule has always done.
+- **Not in the history:**
+  - messages refused for identity, which are not saved;
+  - manual `store.update` calls (not supplier messages).
+- **Legacy back-fill:** a legacy row updated before version 2 is back-filled with its current data.
+- **In-flight sharing and the kept extraction** live in process memory.
 

@@ -28,20 +28,55 @@ const unnamedQuoteLabel = (at = new Date()) => `Unnamed quote ${at.toISOString()
 export interface SavedAnalysis extends Analysis {
   /** Which stored quotation each `suppliers` entry came from, in the same order. */
   quotationIds: number[];
+  /** Which supplier each entry is, in the same order. */
+  supplierIds: number[];
 }
 
 export function analyseSaved(records: StoredQuotation[], requirement: Requirement): SavedAnalysis {
-  const suppliers: SupplierAnalysis[] = records.map((r) =>
-    r.status === "extracted"
-      ? { ok: true, supplier: r.supplier.name, quotation: r.quotation, issues: r.issues, ...assess(r.quotation, requirement) }
-      : { ok: false, supplier: r.supplier.name, failure: { ok: false, rawText: r.sourceText, ...r.failure } },
-  );
-  return { suppliers, comparison: compareAnalyses(suppliers, requirement), quotationIds: records.map((r) => r.id) };
+  const label = supplierLabels(records);
+  const suppliers: SupplierAnalysis[] = records.map((r) => {
+    if (r.status !== "extracted") return { ok: false, supplier: label(r), failure: { ok: false, rawText: r.sourceText, ...r.failure } };
+    // Same-named suppliers are labelled apart everywhere, including the cost rows built from the quotation.
+    const quotation = label(r) === r.supplier.name ? r.quotation : { ...r.quotation, supplier: { ...r.quotation.supplier, name: label(r) } };
+    return { ok: true, supplier: label(r), quotation, issues: r.issues, ...assess(quotation, requirement) };
+  });
+  return { suppliers, comparison: compareAnalyses(suppliers, requirement), quotationIds: records.map((r) => r.id), supplierIds: records.map((r) => r.supplier.id) };
 }
 
-/** Compare each supplier's latest stored quotation. */
-export function compareLatestSaved(store: QuotationStore, requirement: Requirement): SavedAnalysis {
-  return analyseSaved(store.list({ latestPerSupplier: true }), requirement);
+/** Display names; two different suppliers with the same name are told apart by their supplier id. */
+function supplierLabels(records: StoredQuotation[]): (r: StoredQuotation) => string {
+  const idsByName = new Map<string, Set<number>>();
+  for (const r of records) idsByName.set(r.supplier.name, (idsByName.get(r.supplier.name) ?? new Set()).add(r.supplier.id));
+  return (r) => ((idsByName.get(r.supplier.name)?.size ?? 0) > 1 ? `${r.supplier.name} (supplier ${r.supplier.id})` : r.supplier.name);
+}
+
+export interface CurrentFilter {
+  /** Only this procurement. Default: every procurement (each supplier's latest effective quotation). */
+  procurementId?: number;
+  supplierIds?: number[];
+}
+
+/**
+ * What to compare: each supplier's EFFECTIVE quotation (its current one, revisions applied),
+ * never superseded rows or old messages. A supplier with no effective quotation yet (only failed
+ * attempts) is included with its latest failed attempt, so the buyer sees it could not be read.
+ */
+export function currentQuotations(store: QuotationStore, filter: CurrentFilter = {}): StoredQuotation[] {
+  const scope = filter.procurementId === undefined ? {} : { procurementId: filter.procurementId };
+  const bySupplier = new Map<number, StoredQuotation>();
+  for (const r of store.list(scope)) {
+    if (filter.supplierIds && !filter.supplierIds.includes(r.supplier.id)) continue;
+    const kept = bySupplier.get(r.supplier.id);
+    const better = !kept || (r.status === "extracted" ? kept.status !== "extracted" || r.id > kept.id : kept.status === "failed" && r.id > kept.id);
+    if (better) bySupplier.set(r.supplier.id, r);
+  }
+  const effective = new Set(store.list({ ...scope, effective: true }).map((r) => r.id));
+  return [...bySupplier.values()].filter((r) => r.status === "failed" || effective.has(r.id)).sort((a, b) => a.id - b.id);
+}
+
+/** Compare each supplier's current (effective) quotation. */
+export function compareLatestSaved(store: QuotationStore, requirement: Requirement, filter: CurrentFilter = {}): SavedAnalysis {
+  return analyseSaved(currentQuotations(store, filter), requirement);
 }
 
 /**
@@ -107,8 +142,8 @@ export function comparisonView(a: SavedAnalysis) {
     notes: a.comparison.notes,
     suppliers: a.suppliers.map((s, i) =>
       s.ok
-        ? { quotationId: a.quotationIds[i]!, supplier: s.supplier, status: "extracted" as const, cost: s.cost, questions: s.questions.map((q) => q.question) }
-        : { quotationId: a.quotationIds[i]!, supplier: s.supplier, status: "failed" as const, failure: `${s.failure.stage}: ${s.failure.message}` },
+        ? { quotationId: a.quotationIds[i]!, supplierId: a.supplierIds[i]!, supplier: s.supplier, status: "extracted" as const, cost: s.cost, questions: s.questions.map((q) => q.question) }
+        : { quotationId: a.quotationIds[i]!, supplierId: a.supplierIds[i]!, supplier: s.supplier, status: "failed" as const, failure: `${s.failure.stage}: ${s.failure.message}` },
     ),
   };
 }

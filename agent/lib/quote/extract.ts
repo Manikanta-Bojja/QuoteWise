@@ -20,7 +20,7 @@ import { APICallError, generateText, type LanguageModel, NoObjectGeneratedError,
 import type { z } from "zod";
 import { quotewiseModel } from "../model";
 import { mapModelOutput } from "./map-model-output";
-import { MAX_REPLACED_SHARE, MODEL_KEY_COUNT, type ModelQuote, modelKeyList, modelQuoteSchema, prepareModelReply } from "./model-schema";
+import { MAX_REPLACED_SHARE, MODEL_KEY_COUNT, type ModelQuote, modelKeyList, modelQuoteSchema, prepareModelReply, type WithdrawableField } from "./model-schema";
 import { ModelCallError, type RetryPolicy, withRetry } from "./retry";
 import { type Quotation, quotationSchema } from "./schema";
 import { normalize, type ValidationIssue, validateQuotation } from "./validation";
@@ -98,12 +98,25 @@ export interface SchemaIssue {
   message: string;
 }
 
+/**
+ * What a message says about an EARLIER quotation from the same supplier, each backed by the
+ * supplier's exact words (checked against the message). Absent from a first quotation, normally.
+ * - replaces: the message replaces the earlier quotation as a whole; nothing old carries over.
+ * - withdrawn: earlier terms it withdraws or makes unclear; they must not stay active.
+ */
+export interface RevisionSignals {
+  replaces?: { words: string };
+  withdrawn: { field: WithdrawableField; words: string }[];
+}
+
 export type ExtractionResult =
   | {
       ok: true;
       quotation: Quotation;
       /** What mapping and validation changed or dropped. Empty when the model was faithful. */
       issues: ValidationIssue[];
+      /** Only used when the message revises a saved quotation (see merge-update.ts). */
+      revision?: RevisionSignals;
     }
   | {
       ok: false;
@@ -130,6 +143,7 @@ Use only what the quotation text says.
 - An alternative or conditional offer beside the main quote ("agar double wall chahiye toh 24", "2000 lene pe 11", "only for orders above 1000") is not the main quote: put it in other_offers with its words, its condition, and its own price, price_basis and price_qty, and never use its price or spec for the main fields.
 - List every vague, approximate or conditional phrase in "unclear" with field, kind ("approximate", "vague" or "conditional"), the exact words and a short polite question for the supplier.
 - If the quote contradicts itself (GST both included and extra, two different rates, two delivery times), do not choose: set that fact missing and add a "conflicts" entry quoting each statement verbatim, with a question.
+- The message may revise an earlier quotation ("revised rate", "ab delivery 7 din"). Fill only what this message says; everything else is missing. If it withdraws an earlier term or makes it unclear ("freight ab alag se batayenge", "old rate valid nahi hai"), add it to "withdrawn" with the field and the exact words. Only if it says it replaces or cancels the earlier quotation as a whole, copy those words into replacement_words.
 
 Return one JSON object (not an array) with exactly these keys and no others:
 ${modelKeyList()}
@@ -228,6 +242,7 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
 
   const mapped = mapModelOutput(draft, { supplierName: options.supplierName, channel: options.channel });
   const { quotation, issues } = validateQuotation(mapped.fields, rawText);
+  const revision = revisionSignals(draft, rawText, issues);
   issues.unshift(
     ...fixes.map((f) => ({ code: "MODEL_FORMAT_FIXED" as const, rule: "mapping", path: f.key, message: `Model JSON: ${f.key}: ${f.message}` })),
     ...mapped.issues,
@@ -251,7 +266,24 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
       validationIssues: toIssues(parsed.error),
     };
   }
-  return { ok: true, quotation: parsed.data, issues };
+  return { ok: true, quotation: parsed.data, issues, ...((revision.replaces || revision.withdrawn.length) && { revision }) };
+}
+
+/** The reply's revision keys, kept only when the supplier's words are really in the message. */
+function revisionSignals(draft: ModelQuote, rawText: string, issues: ValidationIssue[]): RevisionSignals {
+  const text = normalize(rawText);
+  const inText = (words: string, path: string) => {
+    const ok = !!words.trim() && text.includes(normalize(words.trim()));
+    if (!ok && words.trim()) {
+      issues.push({ code: "REVISION_WORDS_NOT_IN_TEXT", rule: "revision", path, message: `"${words}" is not in the message; ignored`, discarded: words });
+    }
+    return ok;
+  };
+  const replacement = draft.replacement_words ?? "";
+  return {
+    ...(inText(replacement, "replacement_words") && { replaces: { words: replacement.trim() } }),
+    withdrawn: (draft.withdrawn ?? []).filter((w) => inText(w.words, `withdrawn.${w.field}`)).map((w) => ({ field: w.field, words: w.words.trim() })),
+  };
 }
 
 function describeFailure(error: unknown, rawText: string): ExtractionResult {

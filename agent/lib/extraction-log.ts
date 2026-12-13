@@ -31,7 +31,7 @@ export function extractionLogDir(): string {
   return resolve(process.env.QUOTEWISE_LOG_DIR || DEFAULT_EXTRACTION_LOG_DIR);
 }
 
-export type ExtractionLogEvent = "request_started" | "response_received" | "request_error" | "request_timeout" | "extraction_saved" | "extraction_not_saved";
+export type ExtractionLogEvent = "request_started" | "response_received" | "request_error" | "request_timeout" | "extraction_saved" | "extraction_not_saved" | "duplicate_reused" | "identity_unresolved";
 
 export interface ExtractionLogEntry {
   kind: "quotation_extraction";
@@ -53,7 +53,18 @@ export interface ExtractionLogEntry {
   quotationId?: number;
   status?: "extracted" | "failed";
   failureStage?: string;
+  /** On `extraction_saved` / `duplicate_reused`: what the message did, and where it went. */
+  action?: "created" | "updated" | "replaced" | "unchanged" | "not_applied";
+  messageId?: number;
+  supplierId?: number;
+  procurementId?: number | null;
+  /** On `identity_unresolved`: why nothing was saved. */
+  identity?: "ambiguous" | "conflict" | "invalid";
+  /** On `duplicate_reused`: why no extraction was made (see extract-once.ts). */
+  duplicateReason?: "in_progress" | "same_turn" | "recently_saved";
 }
+
+type SavedWhere = Pick<ExtractionLogEntry, "action" | "messageId" | "supplierId" | "procurementId">;
 
 export interface ExtractionLogContext {
   model: string;
@@ -132,14 +143,33 @@ export function extractionRequestLog(context: ExtractionLogContext) {
       }
     },
 
-    /** After the outcome was stored. */
-    saved(record: { id: number; status: "extracted" | "failed"; failure?: { stage: string } }) {
+    /** After the outcome was stored. `status` / `failure` are this message's extraction outcome. */
+    saved(record: { id: number; status: "extracted" | "failed"; failure?: { stage: string } }, where: SavedWhere = {}) {
       write({
         event: "extraction_saved",
         at: new Date().toISOString(),
         quotationId: record.id,
         status: record.status,
         ...(record.failure && { failureStage: record.failure.stage }),
+        ...where,
+      });
+    },
+
+    /** Nothing was saved: the sender's identity needs the buyer (ambiguous, conflicting or invalid evidence). */
+    unresolved(reason: NonNullable<ExtractionLogEntry["identity"]>) {
+      write({ event: "identity_unresolved", at: new Date().toISOString(), identity: reason });
+    },
+
+    /** No extraction was made: this quote was already handled; `record` is the original. */
+    duplicate(record: { id: number; status: "extracted" | "failed"; failure?: { stage: string } }, reason: NonNullable<ExtractionLogEntry["duplicateReason"]>, where: SavedWhere = {}) {
+      write({
+        event: "duplicate_reused",
+        at: new Date().toISOString(),
+        quotationId: record.id,
+        status: record.status,
+        ...(record.failure && { failureStage: record.failure.stage }),
+        duplicateReason: reason,
+        ...where,
       });
     },
 
