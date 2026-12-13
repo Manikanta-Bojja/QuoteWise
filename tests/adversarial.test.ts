@@ -12,7 +12,7 @@ import { validateQuotation } from "../agent/lib/quote/validation";
 import { challengeQuoteTexts } from "./fixtures/challenge-quote-texts";
 import { meenaRequirement } from "./fixtures/challenge-quotes";
 import { faithfulFields, faithfulReply, scriptedModel } from "./fixtures/scripted-replies";
-import { check } from "./helpers";
+import { check, sourcedPrice } from "./helpers";
 
 const textFor = (name: string) => challengeQuoteTexts.find((t) => t.supplierName === name)!.text;
 
@@ -123,10 +123,11 @@ describe("dispatch vs delivery", () => {
 describe("conditional offers and specifications", () => {
   it("Sharma's conditional ₹19 taken as the main price → unknown", () => {
     const r = plant("Sharma Traders", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 19, source: "agar 5-ply chahiye toh 19" } };
+      q.pricing = sourcedPrice(19, "per_piece", "agar 5-ply chahiye toh 19");
     });
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "unknown" } });
-    expect(r.codes).toEqual(["FROM_CONDITIONAL_OFFER@pricing.unitPriceInr"]);
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "unknown" } });
+    // The figure belongs to a conditional offer, and its words do not say per piece either.
+    expect(r.codes).toEqual(["FROM_CONDITIONAL_OFFER@pricing.amountInr", "BASIS_NOT_STATED@pricing.basis"]);
   });
 
   it("Sharma's 5-ply option taken as the quoted spec → unknown", () => {
@@ -151,12 +152,12 @@ describe("conditional offers and specifications", () => {
     expect(r.codes).toEqual(["NOT_A_SPEC@spec.ply"]);
   });
 
-  it("'rate 12 rupaye' confirmed as per piece → interpretation", () => {
+  it("'rate 12 rupaye' claimed as per piece → figure kept, basis unknown", () => {
     const r = plant("Sharma Traders", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 12, source: "rate 12 rupaye hai" } };
+      q.pricing = sourcedPrice(12, "per_piece", "rate 12 rupaye hai");
     });
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "estimated", basis: "interpretation" } });
-    expect(r.codes).toEqual(["UNSUPPORTED_READING@pricing.unitPriceInr"]);
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "confirmed", value: 12 }, basis: { status: "unknown" } });
+    expect(r.codes).toEqual(["BASIS_NOT_STATED@pricing.basis"]);
   });
 
   it("credit 'for registered businesses' confirmed → conditional", () => {
@@ -173,11 +174,7 @@ describe("conditional offers and specifications", () => {
 
   it("'about 0.32 kg' cited as '0.32 kg' and confirmed → approximate", () => {
     const r = plant("Arya Corrugators", (q) => {
-      q.pricing = {
-        basis: "per_kg",
-        pricePerKgInr: { status: "confirmed", value: 42, source: "₹42 per kg" },
-        weightPerBoxKg: { status: "confirmed", value: 0.32, source: "0.32 kg" },
-      };
+      q.pricing = sourcedPrice(42, "per_kg", "₹42 per kg", { weightPerBoxKg: { status: "confirmed", value: 0.32, source: "0.32 kg" } });
     });
     expect(r.quotation.pricing).toMatchObject({ weightPerBoxKg: { status: "estimated", basis: "approximate" } });
   });
@@ -221,7 +218,7 @@ describe("model notes that aren't grounded", () => {
 describe("contradictory quotations: conflicts are kept, not resolved", () => {
   it("GST both included and extra", () => {
     const r = check("Rate ₹14/pc including GST.\nGST 18% extra.", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 14, source: "₹14/pc" } };
+      q.pricing = sourcedPrice(14, "per_piece", "₹14/pc");
       q.gst = { status: "confirmed", value: { mode: "inclusive" }, source: "including GST" };
     });
     expect(r.quotation.gst.status).toBe("unknown");
@@ -232,9 +229,9 @@ describe("contradictory quotations: conflicts are kept, not resolved", () => {
 
   it("two different per-piece rates", () => {
     const r = check("Rate ₹14 per piece.\nFinal rate ₹15 per piece.", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 14, source: "Rate ₹14 per piece" } };
+      q.pricing = sourcedPrice(14, "per_piece", "Rate ₹14 per piece");
     });
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "unknown" } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "unknown" } });
     expect(r.quotation.conflicts[0]).toMatchObject({ field: "price" });
     expect(r.quotation.conflicts[0]!.question).toContain("₹14, ₹15");
   });
@@ -257,10 +254,10 @@ describe("contradictory quotations: conflicts are kept, not resolved", () => {
 
   it("not a conflict: a conditional second rate", () => {
     const r = check("Rate ₹14 per piece. Agar 1000 lo toh ₹12 per piece.", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 14, source: "Rate ₹14 per piece" } };
+      q.pricing = sourcedPrice(14, "per_piece", "Rate ₹14 per piece");
     });
     expect(r.quotation.conflicts).toEqual([]);
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "confirmed", value: 14 } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "confirmed", value: 14 } });
     expect(r.quotation.ambiguities).toEqual([expect.objectContaining({ kind: "conditional" })]);
   });
 

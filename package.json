@@ -16,9 +16,11 @@
     "test": "vitest run --exclude tests/live/**",
     "test:live": "vitest run tests/live --no-file-parallelism",
     "test:live:smoke": "vitest run tests/live/smoke.live.test.ts",
+    "test:live:sharma": "vitest run tests/live/sharma.live.test.ts",
     "test:live:six": "vitest run tests/live/six-suppliers.live.test.ts",
     "test:live:cases": "vitest run tests/live/cases.live.test.ts",
-    "demo": "tsx scripts/demo-pipeline.ts"
+    "demo": "tsx scripts/demo-pipeline.ts",
+    "demo:saved": "tsx scripts/demo-saved.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.139",

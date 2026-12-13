@@ -42,7 +42,7 @@ The project now lives directly in `chaos_agent/` (moved up from `chaos_agent/quo
 chaos_agent/
   agent/
     agent.ts                       model + reasoning config
-    instructions.md                system prompt (QuoteWise identity, placeholder behavior)
+    instructions.md                system prompt: tool use (extract + save once, compare saved), honesty about costs
     channels/eve.ts                default eve channel + auth
     lib/quote/schema.ts            Zod quotation + requirement schemas
     lib/quote/landed-cost.ts       deterministic landed-cost calculator
@@ -58,20 +58,25 @@ chaos_agent/
       types.ts                     rule interfaces, issue codes, fact paths
       rules/provenance.ts          cited words exist; numbers are written in them
       rules/spec.ts                ply/size written as such, not from a conditional offer
-      rules/price.ts               no conditional price as main; unit must be stated
+      rules/price.ts               a figure from a conditional clause is not the main price
+      rules/basis.ts               price basis (per piece / per kg / lump sum) only when the words say it
       rules/readings.ts            GST incl/extra, freight incl/extra, dispatch/delivery
       rules/certainty.ts           hedged or conditional wording is never confirmed
       rules/conflicts.ts           contradictory statements → unknown + conflict
       rules/notes.ts               ground model notes; add missed ambiguities
+      rules/offers.ts              offers and conditions must be in the quote
     lib/quote/clarify.ts           per-supplier clarification questions
     lib/quote/compare.ts           supplier comparison (known / estimated / unknown)
     lib/quote/analyse.ts           pipeline: extract → validate → cost → questions → compare
+    lib/store/                     SQLite storage only (node:sqlite): migrations, save/get/list/update
+    lib/saved-analysis.ts          bridge: extractAndSave; analyse/compare saved quotes (no model); tool views
     tools/calculate_landed_cost.ts eve tool wrapping the calculator
-    tools/extract_quotation.ts     eve tool wrapping extraction
-    tools/compare_suppliers.ts     eve tool: costs, questions and comparison for quotations
+    tools/extract_quotation.ts     eve tool: extract one quote and save it (failures too)
+    tools/compare_suppliers.ts     eve tool: compare the latest saved quotes (no model call)
   scripts/
     demo-pipeline.ts               end-to-end demo on the six quotes (scripted or --live)
     replay-live.ts                 re-run saved real model replies through local code (no API)
+    demo-saved.ts                  SCRIPTED: eve tools extract + save six quotes, compare from SQLite
   tests/
     fixtures/challenge-quotes.ts      the six suppliers as structured quotes + Meena's requirement
     fixtures/challenge-quote-texts.ts the six supplier messages as plain text
@@ -88,8 +93,18 @@ chaos_agent/
     live/smoke.live.test.ts           LIVE: one short Hinglish quote (exactly 1 request, no retry)
     live/smoke-run.ts                 the smoke procedure + checks, shared with smoke-guard
     smoke-guard.test.ts               smoke procedure with fetch stubbed: 1 request, event log, timeout cancel (no network)
+    live-replies.test.ts              the five REAL Gemma replies from live run 1, replayed locally (no network)
+    fixtures/gemma-live-replies.ts    those replies, copied verbatim from tests/live/.results/six-suppliers.json
     live/six-suppliers.live.test.ts   LIVE: the six challenge quotes (6 calls, in order)
     live/cases.live.test.ts           LIVE: four Hinglish/contradiction cases (4 calls)
+    live/six-checks.ts                the six-supplier live checks (no key loading)
+    six-checks-guard.test.ts          those live checks run on the scripted pipeline, so they track the domain
+    live/sharma.live.test.ts          LIVE: Sharma only (exactly 1 request, no retry)
+    live/sharma-run.ts                the Sharma procedure + checks, shared with sharma-guard
+    sharma-guard.test.ts              Sharma procedure with fetch stubbed (no network)
+    pricing-generality.test.ts        synthetic suppliers and pricing conventions (scripted)
+    store.test.ts                     SQLite round trips, projections, updates, comparison from the database
+    eve-tools.test.ts                 the eve tools on SQLite, fetch stubbed and counted
     live/.results/                    saved live outputs (gitignored)
   AGENTS.md / CLAUDE.md            eve-provided guidance for coding agents
   BUILD_LOG.md                     this file
@@ -98,7 +113,7 @@ chaos_agent/
   package.json, tsconfig.json, .gitignore, .vercelignore
 ```
 
-Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `quotewise-gemma-extraction`. Commits: `16fc2d3` checkpoint (all work up to the interrupted run 2), `2322d29` smoke-test safety and response logging, then the request-timeout commit (see the last log entry).
+Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `main`. Commits: `16fc2d3` checkpoint (all work up to the interrupted run 2), `2322d29` smoke-test safety and response logging, `fa48064` request timeout and request-start logging. Everything after that (hardening, audit, price model, storage, tools) is not yet committed.
 
 ## Setup commands
 
@@ -110,14 +125,30 @@ npm test                                          # mocked/scripted tests only
 npm run test:live:smoke                           # LIVE: exactly one request, no retry; run first (needs GOOGLE_GENERATIVE_AI_API_KEY)
 npm run test:live:six                             # LIVE: six suppliers, one call each, in order
 npm run test:live:cases                           # LIVE: four Hinglish/contradiction cases
-npm run test:live                                 # LIVE: all three files, one at a time (11 calls)
+npm run test:live:sharma                          # LIVE: Sharma only, exactly one request, no retry
+npm run test:live                                 # LIVE: all four files, one at a time (12 calls)
 npx tsx scripts/replay-live.ts tests/live/.results/six-suppliers.json   # replay saved replies, no API
 npm run demo                                      # pipeline on the six quotes, SCRIPTED model
 npm run demo -- --live                            # same with the real model
+npm run demo:saved                                # SCRIPTED: eve tools + SQLite, 0 model calls to compare
 npm run dev                                       # interactive REPL
 npm exec -- eve dev --no-ui                       # headless server at http://127.0.0.1:2000
 npx eve info                                      # resolved app info
 ```
+
+## Verification status: scripted vs live (2026-12-13)
+
+Scripted and mocked checks replace the model or the network. They show that the code around the model behaves; they say **nothing** about how accurately a real model extracts quotes.
+
+| What | Scripted / mocked | Live (real Gemma) |
+| --- | --- | --- |
+| Calculator, validation, questions, comparison | `npm test` 269/269 | n/a (no model involved) |
+| Extraction with the flat schema, original key names | yes | **1 short Hinglish quote passed** (smoke run 1, 2026-12-12) |
+| Extraction with the current keys and the price model (`price_condition`, object `other_offers`) | yes | **not verified**: smoke 2 got a 503, smoke 3 got no answer in 300 s, the Sharma check got a 503 |
+| Six challenge quotes | yes (faithful scripted replies) | **never passed**. Run 1: five replies, all rejected by the then-strict checks; Nilgiri had a headers timeout. Run 2: interrupted. Those five replies now pass locally as offline replays (`live-replies.test.ts`), which is not a new live run |
+| SQLite storage, saved comparison | yes (`store.test.ts`) | n/a (no model involved) |
+| eve tools (`extract_quotation` saves, `compare_suppliers` reads) | yes, called directly with `fetch` stubbed (`eve-tools.test.ts`, `demo:saved`) | **not verified**: no live eve conversation has used the tools |
+| Agent follows `instructions.md` | no test | **not verified** |
 
 ## What is currently working
 
@@ -137,11 +168,17 @@ npx eve info                                      # resolved app info
 - Smoke safety (no API calls made): the smoke test is single-attempt, persists the raw response before parsing, and checks the new key names. Proven against a stubbed `fetch`: one request whether Google answers 200, 429, 503, 400 or the network fails. `npm test` 158/158 (8 files). Typecheck clean.
 - Live smoke with the current key names, tried twice: a 503, then no answer within 300 s. Key names still unverified live.
 - Request timeout (no API calls made): every extraction request is aborted after 240 s. The raw log gets `request_started` before each request and `response` / `error` / `timeout` after it. Proven against a stubbed `fetch`. `npm test` 164/164 (8 files). Typecheck clean.
+- Real-reply hardening (no API calls made): all five saved real Gemma replies (live run 1), which all failed at `schema_validation` before, now go through the local pipeline. Every value kept is backed by the supplier's words; unusable values become unknown per field. `npm test` 193/193 (9 files). Typecheck clean. These are replays of OLD replies, not a new live run.
+- Semantic audit of the five real replies (no API calls made): Sharma keeps the quoted ₹12 as text (superseded by the price model below: ₹12 is now an amount with an unknown basis), with no rate and no landed cost. Pinnacle's "+ GST" is confirmed as extra, with no rate. Arya's free delivery stays conditional. Om's "all incl." stays an interpretation. Kaveri's 4–5 days stay traceable. `npm test` 210/210 (9 files). Typecheck clean.
+- Price model (no API calls made): a price's amount and basis are now independent facts. An unknown basis is never treated as per piece and blocks costing with a question. Alternative offers are structured (words, condition, own price) and never costed. `npm test` 233/233 (10 files). Typecheck clean. The Sharma fixture's ground truth changed: ₹12 confirmed, basis unknown, so it is no longer costed.
+- Live Sharma check of the price model (2026-12-13): ONE request; Google answered 503 "high demand" after 0.9 s. Not retried. No model output, so the new prompt and flat schema are still **unverified live**.
+- Database persistence (2026-12-13; no API calls): SQLite through `node:sqlite`, a storage module kept apart from the calculator and the eve tools, and comparison rerun from stored quotations without a model. `npm test` 258/258 (12 files). Typecheck clean. `eve build` OK.
+- eve tools on the database (2026-12-13; no API calls): `extract_quotation` extracts and saves, failures included; `compare_suppliers` compares saved quotations with no model call; agent instructions rewritten. `npm test` 268/268 (13 files). Typecheck clean. `eve build` OK. `npm run demo:saved` makes 6 model requests to extract and 0 to compare.
 
 ## Pending work and next steps
 
 1. Run `npm run test:live:smoke` (one request), and only if it passes, `npm run test:live:six` once, with the current key names (never tried live). Raw responses land in `tests/live/.results/*.raw.jsonl` as they arrive. Check results with `scripts/replay-live.ts` before calling again. Look into the ~100 s per call. Record real accuracy here.
-2. Write real agent instructions (Meena persona, Hinglish tone, never send without approval, when to recommend vs list options, always use the tools) and confirm a REPL conversation using `extract_quotation` → `compare_suppliers`.
+2. Agent instructions are written (tool use, honesty about costs, recommending vs excluding). Still to do: confirm a live REPL conversation that calls `extract_quotation` once per quote and then `compare_suppliers` without re-extracting, ideally as an eval.
 3. Recommendation with reasons on top of the comparison (deadline, MOQ surplus, unknowns), clearly separate from the facts.
 4. Follow-up message drafts per supplier from `questions`, with human-in-the-loop approval before anything is sent.
 5. Schedules for follow-ups (Pinnacle's unanswered question, 3-day validity); evals; final README with example conversations.
@@ -486,4 +523,351 @@ This closes the gap left by the second smoke attempt, where a hung request left 
   - A non-JSON reply logs `response` with its text.
   - The default timeout is 240 s.
 - **Totals:** `npm test` 164/164 (8 files). Typecheck clean. No live API calls; extraction architecture and model unchanged.
+
+### Hardening against the real Gemma replies (2026-12-13; no API calls)
+
+Input: `tests/live/.results/six-suppliers.json`, saved by live run 1 (2026-12-12). It holds five real replies, all rejected at `schema_validation`; Nilgiri has none, because its call ended in `Headers Timeout Error`. The replies were copied verbatim into `tests/fixtures/gemma-live-replies.ts`, so the tests don't depend on the gitignored folder. No model, provider, domain schema or calculator change.
+
+**What the five replies actually got wrong**
+
+| Failure | Seen in | Now |
+| --- | --- | --- |
+| Whole reply wrapped in a one-element array | all 5 | Unwrapped and reported. An array of 0 or 2+ items, or holding a non-object, is **rejected** (`schema_validation`, "not choosing one"). |
+| `"ply": "3 ply"` (text in a number field) | Kaveri | Read as 3, but only when the text is ONE number with a unit that fits the key (`3 ply`, `₹6,500`, `18%`, `5 din`). Anything else becomes null / not stated: `3 or 5 ply`, `3 kg` for ply, `approx 900`, `4-5`, `14/pc`. The value is then still checked against the source by validation. |
+| `"ply": "missing"` | Sharma | Not one number, so not stated. |
+| `""` in a list field (`inclusions`, `other_offers`) | Kaveri, Arya, Sharma, Om, Pinnacle | `[]`, reported. A non-empty string becomes a one-item list, word for word. |
+| Earlier key names (`weight_kg`, `delivery_kind`, `validity_days`, `size_l`/`size_w`/`size_h`) | all 5 (run 1 predates the renaming) | Read into today's keys, but only those exact names. Size needs all three sides as numbers, and the per-part `_status` / `_src` / `_note` must agree across the three parts, else the size is not stated. If an old and a current key both appear with different values, neither is used. |
+| Invented keys (`price_basis_status`, `gst_rate_src`, `days_min_note`, …; up to 42 in Om) | all 5 | Dropped and reported, never read. |
+| `price_basis: "interpreted"` (invalid enum value) | Sharma | Basis not stated, so the price is unknown (`MODEL_VALUE_WITHOUT_STATUS`). The rest of the quote is kept. |
+| `delivery_kind: "missing"` with 7 days stated | Pinnacle | Delivery unknown (`MODEL_VALUE_MISSING`). The model's own question (dispatch or delivery?) is kept. |
+| `unclear` item with kind `"missing"` | Pinnacle | Kept as `vague` with its wording and question (it was dropped before). An item with no words or question is still dropped. |
+| `"all incl."` read as GST included and freight included | Om | Not confirmed. The model sent `interpreted`, giving estimated / interpretation. If a model claims `stated`, the existing reading rule downgrades it (`UNSUPPORTED_READING`), because no wording states GST or freight outright. |
+
+Code: `prepareModelReply` in `agent/lib/quote/model-schema.ts` (new `readNumberText`, legacy-key handling, array rejection, `unclear` kind fix). `extract.ts` reports a rejected reply. No mapper or validation rule was changed.
+
+**Replay of the six (local, scripted model, `npx tsx scripts/replay-live.ts tests/live/.results/six-suppliers.json`)**
+
+| Supplier | Before | Now (checked against the supplier's text) |
+| --- | --- | --- |
+| Kaveri | schema_validation | ₹14/pc confirmed; 3-ply confirmed; 10×8×4 confirmed; GST 18% extra confirmed; MOQ 1000 confirmed; delivery 4–5 days estimated/interpretation; freight and validity unknown |
+| Nilgiri | model_call (network timeout) | no saved reply; nothing to replay |
+| Arya | schema_validation | ₹42/kg confirmed; weight 0.32 kg estimated/approximate; GST 18% extra confirmed; freight included estimated/interpretation, plus a "within city limits" question; 50% advance confirmed; ply, size and delivery unknown |
+| Om | schema_validation | ₹6,500 lump sum for 500 confirmed; GST and freight estimated/interpretation ("all incl."); delivery unknown, plus a "depends on stock" question |
+| Sharma | schema_validation | price unknown (invalid basis), plus the model's per-piece-or-per-kg question; 2% cash discount confirmed; "agar 5-ply chahiye toh 19" kept as another offer; ply unknown |
+| Pinnacle | schema_validation | ₹15/pc confirmed; GST extra estimated/interpretation, plus a GST-rate question; validity 3 days confirmed; 30-day credit estimated/interpretation (conditional); delivery unknown, plus the dispatch-or-delivery question |
+
+**Tests:** `tests/live-replies.test.ts`, 26 tests, one or more for every failure above, run on the real replies. `tests/model-extraction.test.ts` changed in 3 tests whose expected behaviour changed on purpose, plus 3 new ones:
+- `"3 ply"` → 3, reported; and a new test that text not fitting the pattern stays not stated;
+- the `unclear` kind is now kept as vague, and an item without wording is still dropped (new test);
+- a lone `size_l_status` gives "per-part values disagree" (new test); an absent status is still not stated.
+
+`npm test` 193/193 (9 files). Typecheck clean. No live API calls.
+
+**Remaining limitations**
+- These are replays of OLD replies from the earlier key names. The current key names (`weight`, `size`, `delivery`, `validity`) are still unverified live, and the legacy-key reading exists only for old replies and for a model that slips back.
+- Nilgiri was never extracted live (network timeout in run 1).
+- Pinnacle's "Delivery: 7 days" is lost (unknown) because the model left the kind as `missing`. That is the conservative result; the question to the supplier is kept.
+- Sharma's ₹12 becomes unknown because the model sent an invalid basis. Conservative, but Meena loses the figure until the supplier answers the question.
+- `readNumberText` knows only the units listed in `model-schema.ts`. A new unit spelling becomes not stated, never a guessed number.
+- Semantic accuracy is shown only for these five replies. It is not measured on new live output.
+
+### Semantic audit of the five real replies (2026-12-13; no API calls)
+
+The aim: check that each real reply means the right thing for Meena, including the landed cost, not just that it parses.
+- Method: a local replay with a scripted model (`scripts/replay-live.ts` now also prints notes, questions and the landed cost for 500 boxes within 21 days).
+- No change to the model, provider, domain schema or calculator.
+
+**Before and after (the values that changed are in bold)**
+
+| Supplier | Field | Before | After |
+| --- | --- | --- | --- |
+| Sharma | price | unknown, note "Unit not specified" (the ₹12 survived only in a question's wording) | **unknown, note `Quoted ₹12 ("rate 12 rupaye hai") without saying per piece, per kg or for the whole order; unit unknown`** |
+| Sharma | landed cost | goods / GST / freight unknown, PRICE_UNKNOWN blocker, no per-box figure | unchanged (verified by test) |
+| Sharma | 5-ply offer | "agar 5-ply chahiye toh 19" in other offers | unchanged; not in the price |
+| Pinnacle | GST | estimated/interpretation, exclusive, no rate | **confirmed, exclusive, no rate**, source "+ GST" (`READING_STATED_IN_TEXT`) |
+| Pinnacle | GST cost line | unknown, "GST extra, rate not stated", GST_RATE_UNKNOWN | unchanged: no rate invented; the total is a floor |
+| Arya | freight | estimated/interpretation, note "interpreted 'Free delivery' as freight included" (no condition) | estimated/interpretation, **note + `; conditional: "freight: free delivery within city limits"`** (`CONDITIONAL_TERMS`) |
+| Arya | question | vague: "within city limits" → "specify the city limits…" | **conditional**: same wording and question |
+| Arya | freight cost line | ₹0, estimated, "Included (interpreted …)" | ₹0, estimated, **"Included (… conditional: … within city limits)"** |
+| Om | GST / freight | estimated/interpretation from "all incl.", question "Does that include GST and delivery to my location?" | unchanged (verified, including when a model claims "stated") |
+| Om | cost lines | GST ₹0 and freight ₹0, both estimated; the total is estimated, not confirmed | unchanged |
+| Kaveri | delivery | estimated/interpretation, delivery 4–5 days, source "Delivery 4-5 din", the model's note | unchanged; a model saying "dispatch" is corrected to the supplier's word "Delivery" (`CONTRADICTS_TEXT`) |
+
+**Changes (narrow)**
+- `map-model-output.ts`: when a price has no valid unit, it stays unknown. The quoted figure goes into the note only if `price_src` is in the supplier's text and contains that number. Otherwise the note says the figure was not found, and the number is not kept.
+  - If the model asked nothing about the price, a question is added: "Is ₹12 per piece, per kg, or for the whole order?".
+  - `extract.ts` passes the raw text in as `sourceText` for this check only.
+- `validation/rules/readings.ts`: for GST and freight only, an interpretation becomes confirmed when all of these hold:
+  - the cited words carry only this reading's cue ("+ GST", "GST extra", "free delivery");
+  - the sentence has no approximate, vague or conditional wording;
+  - any GST rate or freight amount in the value is also in those words.
+  - The new issue code is `READING_STATED_IN_TEXT`. Delivery versus dispatch is never confirmed this way.
+- `validation/rules/certainty.ts`: an estimated fact inside a conditional clause gets the condition added to its note if the note doesn't already mention it. This means a conditional offer never reads as unconditional, and a good note (like the hand-written Arya fixture's) is kept.
+- `validation/rules/notes.ts`: a question the model called "vague" is relabelled "conditional" when its wording is in a conditional clause. The model's question is kept.
+
+**Tests**
+- `tests/live-replies.test.ts` has 17 new tests (43 in total), all on the real replies. They cover:
+  - each corrected interpretation;
+  - the landed cost for each case (Sharma not costed; Pinnacle GST unknown; Arya freight estimated with the condition; Om's GST and freight estimated, so the total is not confirmed);
+  - cases where a model changes its claims: an 18% rate the model adds is removed by provenance, while GST extra stays confirmed; "stated" for Arya's freight still stays conditional; a figure that is not in the text is not kept as a note; a model's "dispatch" for Kaveri is corrected.
+- `npm test` 210/210 (9 files). Typecheck clean. The six hand-written fixture tests still pass unchanged. No live API calls.
+
+**Remaining limitations**
+- The domain has no "unknown price basis": Sharma's price is stored as `per_piece` with an unknown rate, and the costing text reads "Per-piece rate not stated". The note and the question say the unit is unknown, but that one costing line is misleading. Fixing it means changing the domain schema or the calculator's wording, which was out of scope.
+- Arya's freight is costed as ₹0 (estimated), and the total is marked complete but estimated. Whether Meena's address is within city limits is unknown; she has to read the condition to know the ₹0 may not hold.
+- Om's "all incl." puts ₹0 for GST and ₹0 for freight into an estimated total. That is right as an estimate, but the confirmed part covers only the ₹6,500.
+- Kaveri's "delivery" kind depends on the model's interpretation of the word "Delivery". It stays estimated.
+- Pinnacle's "Delivery: 7 days" is still unknown, because the model left the kind out. The dispatch-or-delivery question is kept.
+- Every finding comes from replaying OLD replies (earlier key names). Nothing here was measured on new live output.
+
+### Architecture: price amount and basis as independent facts (2026-12-13; no API calls)
+
+**Problem.** The domain had one price fact per basis (`per_piece.unitPriceInr`, `per_kg.pricePerKgInr`, `lump_sum.totalInr`). A figure could not exist without a basis, so a stated figure with an unstated unit had nowhere to go. The old code either:
+- assumed per piece (the hand-written Sharma fixture read ₹12 as per piece, estimated, and the calculator costed 500 × ₹12 = ₹6,000; the comparison then said "Sharma Traders looks cheaper");
+- or dropped the figure entirely (the mapper's per_piece / unknown fallback).
+
+**Decision.** `pricing` is one object of independent facts. Each has its own confirmed / estimated / unknown status and the supplier's words:
+
+```
+pricing: {
+  amountInr      fact  the figure as written ("₹9", "approx ₹11")
+  basis          fact  per_piece | per_kg | lump_sum; unknown when the words do not say
+  weightPerBoxKg fact  used only for per_kg
+  forQuantity    fact  the quantity a lump sum covers; used only for lump_sum
+  condition?     text  supplier's words when the price applies only if something holds
+}
+otherOffers: [{ wording, condition?, price?: <same price shape> }]
+```
+
+- **Model-facing flat schema:**
+  - `price` (figure) and `price_basis` (`missing` allowed) were already separate.
+  - Added `price_condition`.
+  - `other_offers` became a flat object list `{words, condition, price, price_basis, price_qty}`. Plain-string offers (the earlier format, seen live) keep their words and nothing more.
+  - The prompt now says "price is the figure; price_basis only if the words say so; never assume per piece". Its examples are generic; they no longer quote the challenge texts.
+- **Mapper:**
+  - `price_basis: "missing"` means basis unknown, while the figure is kept.
+  - Weight is read only for per kg, and the quantity only for a lump sum.
+  - An offer's figure is cited by the offer's own words.
+- **Validation:** fact paths are dynamic, so each offer's price facts are checked like the main price's.
+  - New rule `basis.ts`: the basis must be in the words around the cited price (per-unit cue; "kg"; "total" or the covered quantity written beside it). Clause first, then sentence.
+    - Exactly the model's basis → kept.
+    - Exactly another basis → corrected, with the figure unchanged.
+    - None, or several ("per pc or per kg") → unknown (`BASIS_NOT_STATED`).
+  - The old price rule's "unit not stated → downgrade the figure" moved here, as a decision about the basis, not the figure.
+  - `price.ts`: a figure from a conditional clause is still not the main price, unless that condition is declared on the price.
+  - `provenance.ts`: a lump-sum quantity may be found in the sentence beside the cited total; the source then widens to that sentence.
+  - `certainty.ts`: it does not "hedge" a basis or quantity, and an offer's own condition does not downgrade the offer's figure.
+  - New rule `offers.ts`: an offer whose words are not in the quote is dropped (`OFFER_NOT_IN_TEXT`); a condition not in the quote is removed (`CONDITION_NOT_IN_TEXT`).
+  - `conflicts.ts`: a clause that is a declared alternative, with its condition found in the quote, is not a second rate.
+- **Calculator:** it costs only when the basis is known and the facts that basis needs are known.
+  - New blocker flags, each with a question: `PRICE_BASIS_UNKNOWN` ("You quoted ₹X. Is that per piece, per kg, or for the whole order?"), `WEIGHT_UNKNOWN`, `LUMP_SUM_QUANTITY_UNKNOWN`.
+  - `CONDITIONAL_PRICE` makes the goods at most estimated and asks whether the condition applies.
+  - Unit status is the worst of amount, basis and weight / quantity.
+  - Alternatives are never costed.
+- **Questions (`clarify.ts`):** the new flags are "missing" questions. An offer whose figure has no basis gets its own question, marked as not affecting the cost. Questions that can change the cost are sorted first.
+- **No supplier-specific logic.** `agent/` contains no supplier names and no challenge-text phrases (the prompt examples and code comments were rewritten generically). The lexicon keeps general trade wording such as "within city" and "registered business".
+
+**Fixture changes (deliberate):**
+- All six fixtures use the new shape.
+- Om's price source is the sentence "500 box — ₹6,500 all incl.", because the covered quantity is part of it.
+- Sharma's ground truth changed: ₹12 confirmed from "rate 12 rupaye hai", basis unknown. The "agar 5-ply chahiye toh 19" option is now an offer: wording, condition "agar 5-ply chahiye", and figure ₹19 with an unknown basis. Sharma is no longer costed, and drops to the end of the incomplete group; the comparison no longer calls it "cheaper".
+
+**Replay of the five saved real replies (local):**
+- Kaveri, Arya and Pinnacle: unchanged costs.
+- Om: amount ₹6,500 confirmed (cited "₹6,500"), basis lump_sum confirmed from the "500 box" beside it, quantity 500 (source widened to the sentence), same ₹6,500 cost.
+- Sharma: amount ₹12 kept as estimated/interpretation (Gemma marked it "interpreted" under the OLD prompt), basis unknown, not costed. The plain-text offer is kept as `{wording: "agar 5-ply chahiye toh 19"}`.
+
+**Tests:** `npm test` 233/233 (10 files). Typecheck clean. No live API calls. Changes in this step:
+- `tests/pricing-generality.test.ts` (new, 23 tests): invented suppliers (Deccan, Ganga, Patel, Lakshmi, Himalaya, Narmada, Konkan, Malwa, Tapti, Sabarmati, Krishna, Coastal, Vindhya) in English email, Hinglish WhatsApp and terse formats, covering:
+  - per piece / per kg / lump sum stated;
+  - amount with an unknown basis (four wordings, each with a model that leaves the basis out and one that claims per piece);
+  - "per pc or per kg" (ambiguous);
+  - approximate amount with a known or unknown basis;
+  - a declared conditional price;
+  - a conditional figure misused as the main price;
+  - an invented condition;
+  - a lump sum for the needed quantity, for a different quantity, with no quantity, and with an invented quantity;
+  - three alternatives with separate conditions, with invented offers or conditions dropped, a figure not in the offer's words, and plain-text offers.
+- Existing tests were updated where the old behaviour was the assumption being removed:
+  - Sharma is not costed (was ₹6,000);
+  - "rate 12 rupaye" claimed per piece → basis unknown (was: figure downgraded);
+  - a per-kg price with no weight → `WEIGHT_UNKNOWN` (was `PRICE_UNKNOWN`);
+  - the comparison order and notes;
+  - the real-reply Sharma tests (the figure is now an amount, not a note).
+- The previous step's mapper-only Sharma note and its added question were removed. The generic `PRICE_BASIS_UNKNOWN` question replaces them.
+
+**Limitations**
+- Basis evidence comes from the lexicon. A unit word it doesn't know ("prati dabba") leaves the basis unknown. That is safe (the price is not costed, and is asked about) but needs vocabulary for other languages. Unit cues are English / Hinglish only.
+- The lump-sum quantity is accepted only if the number is in the cited words or their sentence. A quantity stated elsewhere in the quote stays unknown.
+- Alternatives are recorded and asked about, but never costed or compared. The comparison only lists them as "not costed".
+- A main price declared conditional is costed as an estimate with the condition shown. A conditional figure the model passes off as the main price without declaring the condition is still dropped (`FROM_CONDITIONAL_OFFER`).
+- The live Sharma reply was produced under the old prompt (figure marked "interpreted"). The new prompt and the `price_condition` and object-list `other_offers` keys are **unverified live**; the smoke test now checks for them.
+- The domain-schema change affects every consumer of `pricing`. Everything in this repository was updated; nothing outside it exists yet.
+
+### Live Sharma check of the price model (2026-12-13; ONE API request)
+
+**Purpose:** check the current prompt and flat schema (`price` / `price_basis`, `price_condition`, object `other_offers`) against real Gemma output, on Sharma's voice note: "Bhaiya rate 12 rupaye hai, lekin agar 5-ply chahiye toh 19. Cash payment pe 2% aur kam kar denge."
+
+**Procedure** (`tests/live/sharma-run.ts`, run with `npm run test:live:sharma`):
+- One attempt (`SINGLE_ATTEMPT`), no retry, 240 s request timeout, 300 s test timeout.
+- The raw events go to `tests/live/.results/sharma-<time>.raw.jsonl` as they happen. The result, landed cost (Meena's requirement) and questions go to `tests/live/.results/sharma.json`.
+- `checkSharma` checks every expected behaviour against the quote's words:
+  1. ₹12 confirmed, cited from the supplier's words;
+  2. basis unknown, no condition on the main price;
+  3. a separate offer holding ₹19, with the 5-ply condition, and the main ply unknown;
+  4. the offer's basis unknown;
+  5. a 2% cash discount, with "cash" kept and its source in the text;
+  6. GST, freight, delivery, MOQ, validity and size unknown; no unit price, goods cost or per-box cost, and a `PRICE_BASIS_UNKNOWN` blocker;
+  7. questions about the unit of ₹12 and of ₹19.
+- Guarded offline by `tests/sharma-guard.test.ts` (5 tests, fetch stubbed):
+  - the exact text;
+  - a faithful reply makes 1 request, logs both events, saves the result and passes all checks;
+  - assumed per-piece units for ₹12 and ₹19 are refused by validation;
+  - ₹19 or 5-ply in the main price is caught;
+  - a 503 makes 1 request, is not retried, and is reported.
+- `npm test` 238/238 (11 files). Typecheck clean.
+
+**Result:** one request (`request_started` at 07:36:23.539Z), then `error` after 875 ms: **HTTP 503 UNAVAILABLE, "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."** Stage `model_call`. No automatic retry. `sharma.json` records `ok: false` with no cost and no questions, because there was nothing to cost.
+
+**What this tells us:**
+- Connectivity, the key and the single-attempt guard work: exactly one request was made and logged.
+- Nothing about Gemma's behaviour under the new prompt or schema. Expectations 1 to 7 are **not verified live**.
+- Live attempts so far: smoke 1 passed (old key names), smoke 2 was a 503, smoke 3 timed out, and this Sharma check was a 503. Google's capacity for `gemma-4-26b-a4b-it` is unreliable at these times. The schema was not changed in response.
+
+### Database persistence (2026-12-13; no API calls)
+
+**Goal:** store extracted quotations, so they can be read back, listed, updated and compared again without repeating model calls.
+
+**Choice: SQLite through Node's built-in `node:sqlite`.**
+- Relational, one file, no server, and no new dependency: it ships with Node 24, which the project already requires (`engines.node >= 24`).
+- No native build step, unlike `better-sqlite3` on Windows.
+- Synchronous API, so transactions are straightforward.
+- Postgres would add a server and connection management that a single-user procurement assistant doesn't need yet.
+- Trade-off: Node still labels `node:sqlite` experimental (it prints an `ExperimentalWarning`). The API used is small (`DatabaseSync`, `prepare`, `exec`, `run`, `get`, `all`), so moving to `better-sqlite3` or Postgres later is a contained change.
+
+**Architecture**
+```
+agent/lib/store/database.ts     open, PRAGMAs (foreign keys, WAL, busy timeout), versioned migrations
+agent/lib/store/quotations.ts   save / get / list / update; supplier identity; projections
+agent/lib/store/index.ts        public surface
+agent/lib/saved-analysis.ts     the bridge: extractAndSave, analyseSaved, compareLatestSaved
+```
+- **Separation:**
+  - `agent/lib/store/` imports only domain types and schema (and, as types only, the extraction result type and the validation helpers `factPaths` / `getPath`). It never imports the calculator, comparison, questions or eve tools, and never calls a model.
+  - The bridge is the only place where storage meets the pipeline.
+  - Nothing in `agent/tools` or `agent.ts` imports the database, so the agent bundle is unchanged (`eve build` passes).
+- **Extraction unchanged:** `extractAndSave` calls the existing `extractQuotation` and stores whatever it returns, success or failure.
+- **No calculation on the way in:** costs and questions are not stored. They are recomputed from the stored quotation on demand (`analyseSaved`), so they always reflect the current calculator and any requirement.
+
+**Schema (migration 1)**
+- `suppliers`: `name`, plus a unique `name_key` (lower-case, single spaces). Supplier identity ignores case and spacing; the first spelling seen is kept as the display name.
+- `quotations`:
+  - supplier, channel, `source_text` (the original message, unchanged);
+  - `status` (`extracted` | `failed`), and for failures the stage, message and model reply / schema issues;
+  - `quotation_json`, the validated structured quotation and the source of truth when reading;
+  - `issues_json` (what validation changed);
+  - `revision`, `created_at`, `updated_at`;
+  - a price summary: amount, basis, quantity, weight and condition, each NULL when unknown, plus amount and basis status columns.
+  - CHECKs: extracted ⇔ quotation present; failed ⇔ failure stage present.
+- `quotation_facts`: one row per fact path, from the domain's own `factPaths`. That covers price amount, basis, weight and quantity; spec; quoted quantity; GST; freight; MOQ; delivery; payment; validity; and each offer's price parts. Each row has the status, `value_json`, estimate basis (approximate / interpretation), the supplier's words (`source`) and the note. CHECKs: unknown ⇔ `value_json IS NULL`; estimated ⇔ estimate basis present. **An unknown can't be stored with a value.**
+- `quotation_offers`: wording, condition, and the offer's amount and basis (NULL when unknown) with their status. Offers are kept apart from the main price and never costed.
+- `quotation_notes`: ambiguities and conflicts, with the supplier's words and the question to ask.
+- `schema_migrations`: applied versions. Migrations are append-only, and each runs in one transaction (a failing one leaves nothing behind). A database newer than the code is refused.
+
+**Decisions**
+- **JSON as the source of truth, tables as projections.** The domain quotation is a nested, discriminated structure (confirmed / estimated / unknown facts, unions for GST and freight). Rebuilding it from columns would duplicate the schema and risk drift. Instead:
+  - the quotation is stored as validated JSON and re-validated with `quotationSchema` when read, so a corrupt row fails loudly rather than becoming a guess;
+  - the relational tables are written from it in the same transaction, for querying and audit.
+  - Tests check that the projections match the JSON fact by fact.
+- **Unknown is NULL plus a status, never a default:** there is no `DEFAULT` on any value column, and unknown facts have no `value` when read back.
+- **Saves and updates are atomic:** the row, supplier and projections are written in one `BEGIN IMMEDIATE` transaction, and invalid quotations are refused before anything is written.
+- **Updates** replace the structured quotation (e.g. after the supplier answers a question), rewrite the projections, keep the original text and creation time, and increment `revision`.
+
+**Tests:** `tests/store.test.ts`, 20 tests on a temporary database file, with `fetch` stubbed to fail and count. They cover:
+- migrations: all tables are created, version 1 is recorded once, re-running does nothing, a newer database is refused, and a failed migration is rolled back;
+- round-trips: all six challenge fixtures read back `toEqual` the originals, including after closing and reopening the file, with text, supplier, channel and timestamps;
+- every fact projection equals the quotation (status, value, source, note, estimate basis), and unknowns are NULL and read back with no value;
+- Sharma: ₹12 confirmed with basis NULL / unknown; the "agar 5-ply chahiye toh 19" offer with its condition, ₹19 and basis unknown; the 2% cash discount with its cash source;
+- the price conventions per supplier (per piece, per kg with 0.32 kg, lump sum for 500, basis unknown);
+- GST, freight, MOQ, delivery and payment stored for all six; ambiguities and conflicts stored with their words and questions;
+- comparison from the database **equals** the in-memory comparison of the fixtures exactly;
+- extracting six quotes (scripted model, 6 calls) and saving them, then reopening and comparing, **equals** the full `analyseQuotes` pipeline, with no further model call and 0 network calls;
+- a rerun for 1,000 boxes from the same rows; Sharma is still not costed from the database;
+- a failed extraction is stored (stage, model reply) and appears as a failed row;
+- an update records Sharma's answer (basis per piece): revision 2, the projections are rewritten, and it is now costed at ₹6,000;
+- invalid saves write nothing;
+- supplier identity, and the supplier, status and latest-per-supplier filters.
+
+**Results:** `npm test` 258/258 (12 files). `npm run typecheck` clean. `git diff --check` clean. `eve build` succeeds. `tests/live/.results/` is unchanged, so no API calls were made.
+
+**Limitations**
+- `node:sqlite` is still marked experimental in Node 24 and prints a warning.
+- No eve tool uses the database yet: the agent's tools still pass quotations in tool arguments. Saving from `extract_quotation` and comparing saved quotes from a tool is the next step. It needs a decision on where the file lives in deployment.
+- On Vercel, the serverless filesystem is temporary, so a SQLite file there would not persist. A hosted deployment needs a persistent volume (self-hosted) or a hosted database. The storage API is small enough to re-implement against Postgres.
+- Updates overwrite: earlier revisions are not kept, only the revision counter.
+- A change to the domain schema needs a migration plan for stored `quotation_json` (reading validates it, so old rows would fail loudly rather than silently).
+- One user, one database: no multi-tenant separation, authentication or concurrent-writer tuning beyond WAL and a 5 s busy timeout.
+- Supplier identity is by normalised name only: two suppliers with the same name merge, and one supplier writing its name two different ways stays two suppliers.
+
+### eve tools connected to the database (2026-12-13; no API calls)
+
+**`extract_quotation`** (`agent/tools/extract_quotation.ts`)
+- Calls the existing `extractAndSave`, which calls the existing `extractQuotation` once. There is no second extraction path.
+- Input: `text`, optional `supplierName`, `channel`, and now `requirement`.
+- Every outcome is saved. **Extracted** saves the original text, the validated quotation and the validation issues. **Failed** saves the text, the stage and message, and the model reply when there was one.
+- A failed quote with no known sender (so no name could be read) is saved under the label `Unnamed quote <ISO time>`. That is a label, not an invented supplier name, and it is unique so unnamed quotes never merge. This logic lives in `extractAndSave`, so the attempt is saved without a second model call.
+- Returns (`savedExtractionView` in `agent/lib/saved-analysis.ts`) `saved: true`, `quotationId`, `supplier` and `status`, then:
+  - **extracted:** the structured quotation without the raw text (each fact confirmed / estimated / unknown, with the supplier's words and notes; offers; ambiguities; conflicts); `unknown` (the fact paths the quote doesn't give, leaving out price parts its unit doesn't use, such as weight for a per-piece price); the number of offers; `corrections` (validation messages); and `questions`. Without a requirement, the questions are the quote's own ambiguity and conflict questions. With one, they are the full clarification questions, and `cost` (the landed cost) is added.
+  - **failed:** the stage and message (not the model's raw reply).
+- Clarification questions and costs are derived, not stored. The stored quotation keeps everything they are derived from (unknowns, estimates, ambiguities, conflicts, offers), and they are recalculated on demand.
+
+**`compare_suppliers`** (`agent/tools/compare_suppliers.ts`)
+- The input is now `requirement` plus optional `suppliers` (names). It no longer takes quotation bodies: it reads each supplier's latest saved quotation from SQLite.
+- It then runs the existing `analyseSaved`: `assess` (landed cost, questions) and `compareSuppliers`. The pricing schema and calculator are unchanged.
+- Returns `compared`, `notFound` (names with nothing saved), the comparison `rows` and `notes`, and per supplier the `quotationId`, `cost` and `questions` (or the failure). Quotation bodies are left out, since the agent saw them at extraction.
+- A failed latest attempt appears as a `failed` row. A name given twice is compared once. With nothing saved, it returns `compared: 0` and a message.
+- It imports nothing from extraction's model path and never calls a model.
+
+**`calculate_landed_cost`** is unchanged. It still costs a quotation passed to it, for example the one `extract_quotation` returns.
+
+**Clean tools:** each tool is a thin wrapper. The database (`withQuotationStore`: open, run, always close) and the bridge are imported inside `execute`, so loading the tool list doesn't open a database or load `node:sqlite`. Each call opens the file at `QUOTEWISE_DB_PATH` (default `.quotewise/quotewise.db`) and closes it, so no handle survives between calls or across eve's durable steps. `eve build` bundles the store into the server chunk, with `node:sqlite` left as a runtime import (Node 24).
+
+**Agent instructions** (`agent/instructions.md`) were rewritten from the skeleton text:
+- extract and save each new quote once, one call per supplier;
+- tell the buyer whether it was saved or failed, and why;
+- never re-extract to compare; compare saved quotes with `compare_suppliers`;
+- ask for the requirement (at least the quantity) when it is missing;
+- never invent supplier details;
+- say confirmed / estimated / unknown for every cost, and treat incomplete totals as minimums;
+- don't cost a price with an unstated unit, or alternative offers;
+- explain why a supplier is suggested or out of the running, and what answer would change that;
+- if no cost is complete, give the questions instead of picking a supplier;
+- never contact suppliers.
+
+**Tests:** `tests/eve-tools.test.ts`, 10 tests that call the real tools. `fetch` plays Google, from the scripted faithful replies, and counts every model request. A dummy key is used, and each test gets a temporary database. They show:
+- one extraction makes 1 request and is saved; the returned id reads back the same quotation, text, channel and supplier; Sharma's evidence, unknown basis and 5-ply offer come back to the agent as stored;
+- with a requirement, the cost is returned (Sharma not costed) along with the ₹12 unit question;
+- a failed extraction is saved as failed (stage and model reply) and readable by id; with no name, it is saved under an `Unnamed quote …` label;
+- six suppliers are saved independently with distinct ids and texts, and a fresh handle sees the same records;
+- comparison reads SQLite with **0 extra model requests** and equals the full in-memory pipeline's rows and notes; Sharma's ₹12 question is present;
+- the comparison is recalculated for 2,000 boxes from the same rows, still with 0 requests;
+- the latest quote per supplier is used, a later failed Kaveri attempt shows as a failed row, and the name filter (with duplicates and unknown names) works;
+- with nothing saved, the tool says so;
+- `calculate_landed_cost` still costs a quotation returned by `extract_quotation`.
+
+**Scripted demo:** `npm run demo:saved` (`scripts/demo-saved.ts`) runs the real tools with stubbed `fetch` on a temporary database. It extracts and saves the six quotes (6 requests), then compares for 500 and 1,000 boxes (0 requests each). The 500-box rows match `npm run demo`:
+- complete_estimated: Om ₹13/box, Nilgiri ₹15.30, Arya ₹15.86;
+- incomplete: Pinnacle, Kaveri, Sharma (unit unknown, not costed).
+
+At 1,000 boxes, Om drops to incomplete, because its lump sum covers 500 and is not scaled.
+
+**Results:** `npm test` 268/268 (13 files). `npm run typecheck` clean. `eve build` succeeds. `git diff --check` clean. `tests/live/.results/` is unchanged and no `.quotewise/` folder was created, so no API calls were made and no stray database exists.
+
+**Limitations**
+- The agent's tool use is **not tested end to end with a real model**. The tests call the tools directly. Whether Gemma follows the new instructions (extract once, compare without re-extracting, ask for the quantity) is unverified, and needs a live eve session or an eval.
+- The database has one file per deployment, with no per-buyer or per-session separation: every conversation sees every saved quote. Fine for a single buyer; multi-user use needs a buyer or session key on `quotations`.
+- On Vercel the file system is temporary, so saved quotes would not persist between invocations. Use `eve start`/self-hosting with a persistent `QUOTEWISE_DB_PATH`, or move the store to a hosted database.
+- Re-sending the same quote saves a second record (the latest wins in comparison). There is no deduplication by text.
+- There's no tool yet to answer a supplier's question by updating a saved quote (`store.update` exists), to list saved quotes, or to delete them.
+- The tool's `unknown` list covers the main quote's facts. The offers' own unknowns show only inside `quotation.otherOffers`.
 

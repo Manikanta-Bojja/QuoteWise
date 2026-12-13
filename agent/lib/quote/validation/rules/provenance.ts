@@ -2,9 +2,11 @@
  * Provenance: a value must cite the supplier's words, the words must be in the quote, and every
  * number in the value must be written in those words. Optional numbers that fail (a GST rate on
  * "+ GST", a freight amount on "freight extra") are dropped instead of discarding the whole fact.
+ * A lump-sum quantity is usually written beside the total ("200 boxes — ₹2,400"), so it may be
+ * found in the sentence of the cited words; the source then becomes that sentence.
  */
 import { normalize, numbersIn } from "../text";
-import { type FactRule, unknownBecause } from "../types";
+import { type FactRule, isPricePath, unknownBecause } from "../types";
 
 const DROPPABLE: Record<string, string[]> = {
   gst: ["ratePercent"],
@@ -24,7 +26,7 @@ const written = (n: number, available: number[]) => available.some((a) => Math.a
 export const provenance: FactRule = {
   id: "provenance",
   appliesTo: () => true,
-  check({ path, fact, ctx }) {
+  check({ path, fact, ctx, where }) {
     if (!fact.source?.trim()) {
       return {
         fact: unknownBecause("No supplier wording was cited for this value"),
@@ -62,6 +64,10 @@ export const provenance: FactRule = {
     }
 
     const missing = numbersInValue(value).filter((n) => !written(n, available));
+    if (missing.length > 0 && isPricePath(path, "forQuantity") && where) {
+      const sentence = where.segment.raw;
+      if (numbersInValue(value).every((n) => written(n, numbersIn(sentence)))) return { fact: { ...fact, value, source: sentence }, issues };
+    }
     if (missing.length > 0) {
       return {
         fact: unknownBecause(`Numbers not in the supplier's words: ${missing.join(", ")}`),

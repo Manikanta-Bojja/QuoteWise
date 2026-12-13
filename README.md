@@ -6,13 +6,18 @@ An [eve](https://eve.dev) agent that turns a pile of messy supplier quotes into 
 
 ## What works so far
 
-Pipeline: supplier text → extraction (model) → validation → landed cost → questions → comparison. Only extraction uses a model; everything after it is deterministic code.
+Pipeline: supplier text → extraction (model) → validation → saved to SQLite → landed cost → questions → comparison. Only extraction uses a model; everything after it is deterministic code, and comparing saved quotes never calls the model.
 
-- `extract_quotation` tool: plain-text quote → structured quotation. Unstated fields stay unknown. Approximate or interpreted wording is marked estimated. Conditional offers are kept apart from the main quote. Contradictions are kept as conflicts, not resolved. Rules (English + Hinglish) check the model's answer against the supplier's words and correct or reject what the words don't support.
+Prices: the figure and its basis (per piece, per kg, or a lump sum for a stated quantity) are separate facts, each with the supplier's words. A basis the words don't state stays unknown, is never assumed to be per piece, and the price is not costed until the supplier says. Conditional prices are costed only as estimates. Alternative offers keep their own condition and price and are never costed.
+
+- `extract_quotation` tool: plain-text quote → structured quotation, **saved to the database** (failed attempts too). Returns the quotation id, supplier, status, the quotation with its evidence and uncertainty, what is unknown, offers, corrections and questions (plus the landed cost when a requirement is given). Unstated fields stay unknown. Approximate or interpreted wording is marked estimated. Conditional offers are kept apart from the main quote. Contradictions are kept as conflicts, not resolved. Rules (English + Hinglish) check the model's answer against the supplier's words and correct or reject what the words don't support.
 - `calculate_landed_cost` tool: landed cost for the quantity needed (goods, GST, freight), split into confirmed, estimated and unknown, with MOQ, spec, delivery, payment and validity flags.
-- `compare_suppliers` tool: per-supplier costs and clarification questions, and a comparison grouped by how complete each cost is. It is not a recommendation.
+- `compare_suppliers` tool: reads each supplier's latest **saved** quotation (or only the named suppliers) and recalculates per-supplier costs, clarification questions and a comparison grouped by how complete each cost is, for the requirement given. It never calls the model. It is not a recommendation.
+- Database (`agent/lib/store/`, SQLite through Node's built-in `node:sqlite`): stores each supplier's original text, the structured quotation (or the extraction failure), validation issues and timestamps. `agent/lib/saved-analysis.ts` extracts once and saves (`extractAndSave`), and reruns landed cost, questions and comparison from stored quotations with no model call (`analyseSaved`, `compareLatestSaved`). The `extract_quotation` and `compare_suppliers` tools use it; each tool call opens the database file and closes it again.
 
-Not yet: a passing live run on all six quotes, agent instructions, recommendations, follow-up messages, PDF/photo/voice input.
+Agent instructions (`agent/instructions.md`): extract and save each new quote once, report saved or failed, compare saved quotes without re-extracting, ask for the quantity when missing, never invent details, label every cost confirmed, estimated or unknown, and explain why a supplier is suggested or excluded.
+
+Not yet: a passing live run on all six quotes, a live conversation using the tools, follow-up messages, PDF/photo/voice input.
 
 ## Model
 
@@ -37,10 +42,12 @@ npm test                     # mocked/scripted tests only; no key needed, no API
 npm run test:live:smoke      # LIVE: exactly ONE API request, no retry (short Hinglish quote). Run this first.
 npm run test:live:six        # LIVE: the six challenge quotes, one call each, in order
 npm run test:live:cases      # LIVE: four Hinglish/contradiction cases, one call each
-npm run test:live            # LIVE: all of the above, one file at a time (11 calls)
+npm run test:live:sharma     # LIVE: Sharma's quote only, exactly ONE request, no retry
+npm run test:live            # LIVE: all of the above, one file at a time (12 calls)
 npx tsx scripts/replay-live.ts tests/live/.results/six-suppliers.json   # re-check saved replies, no API calls
 npm run demo                 # whole pipeline on the six challenge quotes, SCRIPTED model
 npm run demo -- --live       # the same with the real model
+npm run demo:saved           # SCRIPTED, no network: the eve tools extract + save six quotes, then compare from SQLite (0 model calls)
 ```
 
 Scripted tests and the scripted demo replace the model with hand-written replies. They show the code around the model works. They say nothing about how accurately a real model extracts quotes.
@@ -57,10 +64,13 @@ Each run's result is saved in the same folder, so you can inspect or replay it w
 ## Environment variables
 
 - `GOOGLE_GENERATIVE_AI_API_KEY`: Google AI Studio API key for the Gemini API. Used by the eve agent and by `extract_quotation`. Keep it in `.env.local` (gitignored), never in code.
+- `QUOTEWISE_DB_PATH` (optional): the SQLite database file. Default `.quotewise/quotewise.db` (gitignored).
 
 ## Known limitations
 
-- Live status: connectivity and one short Hinglish extraction are verified, with the model's earlier key names; the current key names (`weight`, `size`, `delivery`, `validity`) have not been sent to the real model yet. The six challenge quotes have not yet passed live (first run failed on JSON format, since fixed locally; second run interrupted). Tool calling in a live conversation is unverified. Extraction accuracy is not measured.
+- **Live status:** one short Hinglish extraction passed, with the model's earlier key names. The current reply format (renamed keys, `price_condition`, structured `other_offers`) has **not** been answered by the real model: the three attempts since got two 503s and one timeout. The six challenge quotes have never passed live. The five real replies from the first six-quote run are replayed offline only. The eve tools and agent instructions are untested in a live conversation. Extraction accuracy is not measured. See the verification table in BUILD_LOG.md.
+- The database is one file for everyone, with no separation between buyers or sessions. On Vercel the file would not persist: use a persistent `QUOTEWISE_DB_PATH` (self-hosted) or a hosted database.
+- A price's unit is recognised from English/Hinglish cue words only; any other wording leaves it unknown, and the price is not costed.
 - Gemma 4 rejects constrained JSON output ("too many states for serving"), so JSON mode with local checks is used. It does not always follow the requested shape; garbled fields become unknown.
 - Live calls take about 100 s each.
 - Validation recognises the phrases in `agent/lib/quote/validation/lexicon.ts`. Other wording is not recognised, and negation ("GST not included") is not handled.

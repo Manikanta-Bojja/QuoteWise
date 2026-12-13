@@ -32,9 +32,11 @@ function fact(f: { status: string; value?: unknown; basis?: string }): string {
 
 function price(q: Quotation): string {
   const p = q.pricing;
-  if (p.basis === "per_piece") return `per piece ${fact(p.unitPriceInr)}`;
-  if (p.basis === "per_kg") return `per kg ${fact(p.pricePerKgInr)} × weight ${fact(p.weightPerBoxKg)}`;
-  return `lump sum ${fact(p.totalInr)} for ${p.forQuantity}`;
+  const parts = [`amount ${fact(p.amountInr)}`, `basis ${fact(p.basis)}`];
+  if (p.weightPerBoxKg.status !== "unknown") parts.push(`weight ${fact(p.weightPerBoxKg)}`);
+  if (p.forQuantity.status !== "unknown") parts.push(`for ${fact(p.forQuantity)}`);
+  if (p.condition) parts.push(`only if "${p.condition}"`);
+  return parts.join("; ");
 }
 
 function printSupplier(s: SupplierAnalysis) {
@@ -53,7 +55,7 @@ function printSupplier(s: SupplierAnalysis) {
   console.log(`  delivery  ${fact(q.delivery)}`);
   console.log(`  payment   ${fact(q.paymentTerms)}`);
   console.log(`  validity  ${fact(q.validityDays)}`);
-  if (q.otherOffers.length) console.log(`  other     ${q.otherOffers.join("; ")}`);
+  for (const o of q.otherOffers) console.log(`  other     "${o.wording}"${o.condition ? ` only if "${o.condition}"` : ""}${o.price ? `: ${o.price.amountInr.status === "unknown" ? "no figure" : fact(o.price.amountInr)}, basis ${fact(o.price.basis)}` : ""} (not costed)`);
   if (q.inclusions.length) console.log(`  includes  ${q.inclusions.join("; ")}`);
   for (const c of q.conflicts) console.log(`  CONFLICT  ${c.field}: ${c.statements.map((x) => `"${x}"`).join(" vs ")}`);
   console.log(`  validation changes: ${s.issues.length ? "" : "none"}`);

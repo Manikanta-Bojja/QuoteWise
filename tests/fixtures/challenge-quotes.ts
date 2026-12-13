@@ -9,6 +9,17 @@
  */
 import { type Quotation, type QuotationInput, quotationSchema, type Requirement } from "../../agent/lib/quote/schema";
 
+const unknownFact = { status: "unknown" } as const;
+/** A price whose figure and basis are both stated in `source`. */
+const statedPrice = (amount: number, basis: "per_piece" | "per_kg" | "lump_sum", source: string) => ({
+  amountInr: { status: "confirmed" as const, value: amount, source },
+  basis: { status: "confirmed" as const, value: basis, source },
+  weightPerBoxKg: unknownFact,
+  forQuantity: unknownFact,
+});
+/** What the mapper writes when a figure is given without saying what it is for. */
+export const BASIS_NOT_STATED = "Not stated whether the price is per piece, per kg or for the whole order";
+
 /** Meena's need: 500 boxes, 3-ply, about 10 × 8 × 4 in, Diwali three weeks away. */
 export const meenaRequirement: Requirement = {
   quantity: 500,
@@ -26,7 +37,7 @@ const kaveri: QuotationInput = {
     dimensions: { status: "confirmed", value: { lengthIn: 10, widthIn: 8, heightIn: 4 }, source: "10x8x4" },
   },
   quotedQuantity: notStated,
-  pricing: { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 14, source: "₹14/pc" } },
+  pricing: statedPrice(14, "per_piece", "₹14/pc"),
   gst: { status: "confirmed", value: { mode: "exclusive", ratePercent: 18 }, source: "+ GST 18%" },
   freight: notStated,
   moq: { status: "confirmed", value: 1000, source: "Minimum order 1000 pcs" },
@@ -39,7 +50,7 @@ const nilgiri: QuotationInput = {
   supplier: { name: "Nilgiri Boxes", channel: "email" },
   spec: { ply: notStated, dimensions: notStated },
   quotedQuantity: notStated,
-  pricing: { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 13.5, source: "₹13.50 per piece" } },
+  pricing: statedPrice(13.5, "per_piece", "₹13.50 per piece"),
   gst: { status: "confirmed", value: { mode: "inclusive" }, source: "including GST" },
   freight: {
     status: "estimated",
@@ -59,8 +70,7 @@ const arya: QuotationInput = {
   spec: { ply: notStated, dimensions: notStated },
   quotedQuantity: notStated,
   pricing: {
-    basis: "per_kg",
-    pricePerKgInr: { status: "confirmed", value: 42, source: "₹42 per kg" },
+    ...statedPrice(42, "per_kg", "₹42 per kg"),
     weightPerBoxKg: {
       status: "estimated",
       value: 0.32,
@@ -92,9 +102,9 @@ const om: QuotationInput = {
   spec: { ply: notStated, dimensions: notStated },
   quotedQuantity: { status: "confirmed", value: 500, source: "500 box" },
   pricing: {
-    basis: "lump_sum",
-    totalInr: { status: "confirmed", value: 6500, source: "₹6,500 all incl." },
-    forQuantity: 500,
+    // One figure for the lot: the quantity it covers is written beside it.
+    ...statedPrice(6500, "lump_sum", "500 box — ₹6,500 all incl."),
+    forQuantity: { status: "confirmed", value: 500, source: "500 box — ₹6,500 all incl." },
   },
   gst: {
     status: "estimated",
@@ -124,15 +134,12 @@ const sharma: QuotationInput = {
     dimensions: notStated,
   },
   quotedQuantity: notStated,
+  // The figure ₹12 is stated; what it is for (per piece, per kg, the whole order) is not.
   pricing: {
-    basis: "per_piece",
-    unitPriceInr: {
-      status: "estimated",
-      value: 12,
-      source: "rate 12 rupaye hai",
-      basis: "interpretation",
-      note: "'rate 12 rupaye' does not say per piece; read as per box",
-    },
+    amountInr: { status: "confirmed", value: 12, source: "rate 12 rupaye hai" },
+    basis: { status: "unknown", note: BASIS_NOT_STATED },
+    weightPerBoxKg: notStated,
+    forQuantity: notStated,
   },
   gst: notStated,
   freight: notStated,
@@ -144,14 +151,26 @@ const sharma: QuotationInput = {
     source: "Cash payment pe 2% aur kam kar denge",
   },
   validityDays: notStated,
-  otherOffers: ['5-ply: "agar 5-ply chahiye toh 19"'],
+  // An alternative with its own condition and figure; never the main price.
+  otherOffers: [
+    {
+      wording: "agar 5-ply chahiye toh 19",
+      condition: "agar 5-ply chahiye",
+      price: {
+        amountInr: { status: "confirmed", value: 19, source: "agar 5-ply chahiye toh 19" },
+        basis: { status: "unknown", note: BASIS_NOT_STATED },
+        weightPerBoxKg: notStated,
+        forQuantity: notStated,
+      },
+    },
+  ],
 };
 
 const pinnacle: QuotationInput = {
   supplier: { name: "Pinnacle Pack Solutions", channel: "formal_quotation" },
   spec: { ply: notStated, dimensions: notStated },
   quotedQuantity: notStated,
-  pricing: { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 15, source: "₹15 per piece" } },
+  pricing: statedPrice(15, "per_piece", "₹15 per piece"),
   gst: { status: "confirmed", value: { mode: "exclusive" }, source: "+ GST" },
   freight: notStated,
   moq: notStated,

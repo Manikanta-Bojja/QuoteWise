@@ -86,8 +86,9 @@ export function toModelQuote(q: QuotationFields): ModelQuote {
   });
   const id = (v: number) => v;
   const p = q.pricing;
-  const price = f(p.basis === "per_piece" ? p.unitPriceInr : p.basis === "per_kg" ? p.pricePerKgInr : p.totalInr, id);
-  const weight = f(p.basis === "per_kg" ? p.weightPerBoxKg : { status: "unknown" }, id);
+  const price = f(p.amountInr, id);
+  const weight = f(p.weightPerBoxKg, id);
+  const known = <V>(x: { status: string; value?: unknown }, fallback: V) => (x.status === "unknown" ? fallback : (x.value as V));
   const ply = f(q.spec.ply, id);
   const size = f(q.spec.dimensions, (d: { lengthIn: number; widthIn: number; heightIn: number }) => d);
   const qty = f(q.quotedQuantity, id);
@@ -97,12 +98,12 @@ export function toModelQuote(q: QuotationFields): ModelQuote {
   const delivery = f(q.delivery, (d: { kind: "delivery" | "dispatch"; minDays: number; maxDays: number }) => d);
   const pay = f(q.paymentTerms, (t: { description: string; advancePercent?: number; creditDays?: number; cashDiscountPercent?: number }) => t);
   const validity = f(q.validityDays, id);
-  const unknownPrice = p.basis === "per_piece" && p.unitPriceInr.status === "unknown";
   return {
     supplier: q.supplier.name,
-    price_basis: unknownPrice ? "missing" : p.basis,
+    price_basis: known(p.basis, "missing" as const),
     price: price.v,
-    price_qty: p.basis === "lump_sum" ? p.forQuantity : null,
+    price_qty: known(p.forQuantity, null),
+    price_condition: p.condition ?? "",
     price_status: price.status,
     price_src: price.src,
     price_note: price.note,
@@ -154,7 +155,13 @@ export function toModelQuote(q: QuotationFields): ModelQuote {
     validity_src: validity.src,
     validity_note: validity.note,
     inclusions: q.inclusions,
-    other_offers: q.otherOffers,
+    other_offers: q.otherOffers.map((o) => ({
+      words: o.wording,
+      condition: o.condition ?? "",
+      price: o.price ? known(o.price.amountInr, null) : null,
+      price_basis: o.price ? known(o.price.basis, "missing" as const) : "missing",
+      price_qty: o.price ? known(o.price.forQuantity, null) : null,
+    })),
     unclear: q.ambiguities.map((a) => ({ field: a.field, kind: a.kind, words: a.wording, question: a.question })),
     conflicts: q.conflicts.map((c) => ({ field: c.field, statements: c.statements, question: c.question })),
   };

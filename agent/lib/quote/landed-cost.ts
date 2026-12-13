@@ -3,8 +3,11 @@
  *
  * Money is computed in integer paise to avoid floating-point drift, and returned in rupees.
  * Nothing missing is ever filled in: an unknown input makes its cost line unknown.
+ * A price is costed only when its basis (per piece, per kg, lump sum) is known, with the facts
+ * that basis needs (weight for per kg, the quantity for a lump sum). An amount whose basis is
+ * unknown is never treated as per piece. Alternative offers (`otherOffers`) are never costed.
  */
-import type { FactStatus, Quotation, Requirement } from "./schema";
+import type { FactStatus, Price, Quotation, Requirement } from "./schema";
 
 export type CostItem = "goods" | "gst" | "freight";
 
@@ -32,6 +35,10 @@ export interface Flag {
 
 export type FlagCode =
   | "PRICE_UNKNOWN"
+  | "PRICE_BASIS_UNKNOWN"
+  | "WEIGHT_UNKNOWN"
+  | "LUMP_SUM_QUANTITY_UNKNOWN"
+  | "CONDITIONAL_PRICE"
   | "LUMP_SUM_QUANTITY_MISMATCH"
   | "MOQ_ABOVE_REQUIREMENT"
   | "MOQ_UNKNOWN"
@@ -132,17 +139,19 @@ export function calculateLandedCost(quote: Quotation, requirement: Requirement):
   let goodsPaise: number | null = null;
   let goodsStatus: FactStatus = "unknown";
   let goodsExplanation = unit.explanation;
-  if (quote.pricing.basis === "lump_sum") {
-    if (unit.amountInr !== null && quote.pricing.totalInr.status !== "unknown") {
-      goodsPaise = toPaise(quote.pricing.totalInr.value);
+  const p = quote.pricing;
+  if (p.basis.status !== "unknown" && p.basis.value === "lump_sum") {
+    if (unit.amountInr !== null && p.amountInr.status !== "unknown" && p.forQuantity.status !== "unknown") {
+      goodsPaise = toPaise(p.amountInr.value);
       goodsStatus = worstStatus(unit.status, quantityStatus);
-      goodsExplanation = `Lump sum ${fmt(quote.pricing.totalInr.value)} for ${quote.pricing.forQuantity} pcs`;
+      goodsExplanation = `Lump sum ${fmt(p.amountInr.value)} for ${p.forQuantity.value} pcs`;
     }
   } else if (unit.amountInr !== null) {
     goodsPaise = toPaise(unit.amountInr) * billed;
     goodsStatus = worstStatus(unit.status, quantityStatus);
     goodsExplanation = `${fmt(unit.amountInr)} × ${billed} pcs`;
   }
+  if (goodsPaise !== null && p.condition) goodsExplanation += `, only if "${p.condition}"`;
   const goods: CostLine = {
     item: "goods",
     amountInr: goodsPaise === null ? null : toInr(goodsPaise),
@@ -217,52 +226,94 @@ export function calculateLandedCost(quote: Quotation, requirement: Requirement):
 
 /** True when the quote is explicitly for the quantity needed, so MOQ is not a concern. */
 function coversRequestedQuantity(quote: Quotation, requested: number): boolean {
-  if (quote.pricing.basis === "lump_sum" && quote.pricing.forQuantity === requested) return true;
+  const p = quote.pricing;
+  if (p.basis.status !== "unknown" && p.basis.value === "lump_sum" && p.forQuantity.status !== "unknown" && p.forQuantity.value === requested) return true;
   return quote.quotedQuantity.status === "confirmed" && quote.quotedQuantity.value === requested;
 }
 
 function unitPrice(quote: Quotation, billed: number, flags: Flag[]): LandedCostResult["unitPrice"] {
   const p = quote.pricing;
-  switch (p.basis) {
-    case "per_piece": {
-      if (p.unitPriceInr.status === "unknown") return priceUnknown(flags, "Per-piece rate not stated");
-      return { amountInr: p.unitPriceInr.value, status: p.unitPriceInr.status, explanation: `${fmt(p.unitPriceInr.value)}/pc` };
-    }
+  const unit = pricePerBox(p, billed, flags);
+  if (unit.amountInr === null || !p.condition) return unit;
+  // A price that applies only under a condition is never costed as certain.
+  flags.push({
+    code: "CONDITIONAL_PRICE",
+    field: "price",
+    severity: "warning",
+    message: `The price applies only if: "${p.condition}".`,
+    askSupplier: `You wrote "${p.condition}". Does that condition apply to my order? If not, what is the rate?`,
+  });
+  return { ...unit, status: worstStatus(unit.status, "estimated"), explanation: `${unit.explanation}, only if "${p.condition}"` };
+}
+
+/** "₹9" or "The price" for messages, from what is known. */
+function figure(p: Price): string {
+  if (p.amountInr.status === "unknown") return "The price";
+  const words = p.amountInr.source ? ` ("${p.amountInr.source}")` : "";
+  return `${fmt(p.amountInr.value)}${words}`;
+}
+
+/** Price per box from the independent facts of a price; unknown when any needed fact is. */
+function pricePerBox(p: Price, billed: number, flags: Flag[]): LandedCostResult["unitPrice"] {
+  if (p.amountInr.status === "unknown") {
+    const what = p.basis.status === "unknown" ? "Price" : p.basis.value === "per_kg" ? "Per-kg rate" : p.basis.value === "lump_sum" ? "Total" : "Per-piece rate";
+    return priceUnknown(flags, "PRICE_UNKNOWN", withNote(`${what} not stated`, p.amountInr), "What is your rate per piece for my order?");
+  }
+  if (p.basis.status === "unknown") {
+    return priceUnknown(
+      flags,
+      "PRICE_BASIS_UNKNOWN",
+      withNote(`${figure(p)} is quoted, but not whether it is per piece, per kg or for the whole order; not costed`, p.basis),
+      `You quoted ${fmt(p.amountInr.value)}. Is that per piece, per kg, or for the whole order?`,
+    );
+  }
+  const amount = p.amountInr;
+  const basisStatus = p.basis.status;
+  switch (p.basis.value) {
+    case "per_piece":
+      return { amountInr: amount.value, status: worstStatus(amount.status, basisStatus), explanation: `${fmt(amount.value)}/pc` };
     case "per_kg": {
-      if (p.pricePerKgInr.status === "unknown") return priceUnknown(flags, "Per-kg rate not stated");
       if (p.weightPerBoxKg.status === "unknown") {
-        return priceUnknown(flags, "Priced per kg but box weight not stated", "What is the weight of one box in kg?");
+        return priceUnknown(flags, "WEIGHT_UNKNOWN", `${fmt(amount.value)}/kg, but the weight of one box is not stated`, "What is the weight of one box in kg?");
       }
-      const perBoxPaise = Math.round(p.pricePerKgInr.value * p.weightPerBoxKg.value * 100);
+      const perBoxPaise = Math.round(amount.value * p.weightPerBoxKg.value * 100);
       return {
         amountInr: toInr(perBoxPaise),
-        status: worstStatus(p.pricePerKgInr.status, p.weightPerBoxKg.status),
-        explanation: `${fmt(p.pricePerKgInr.value)}/kg × ${p.weightPerBoxKg.value} kg = ${fmt(toInr(perBoxPaise))}/box`,
+        status: worstStatus(amount.status, basisStatus, p.weightPerBoxKg.status),
+        explanation: `${fmt(amount.value)}/kg × ${p.weightPerBoxKg.value} kg = ${fmt(toInr(perBoxPaise))}/box`,
       };
     }
     case "lump_sum": {
-      if (p.totalInr.status === "unknown") return priceUnknown(flags, "Total not stated");
-      if (p.forQuantity !== billed) {
+      if (p.forQuantity.status === "unknown") {
+        return priceUnknown(
+          flags,
+          "LUMP_SUM_QUANTITY_UNKNOWN",
+          `${fmt(amount.value)} is a total, but not for how many pcs`,
+          `How many pcs does the ${fmt(amount.value)} total cover?`,
+        );
+      }
+      const qty = p.forQuantity.value;
+      if (qty !== billed) {
         flags.push({
           code: "LUMP_SUM_QUANTITY_MISMATCH",
           field: "price",
           severity: "blocker",
-          message: `Lump sum covers ${p.forQuantity} pcs but ${billed} are needed. Not scaled: a lump sum need not be linear.`,
+          message: `Lump sum covers ${qty} pcs but ${billed} are needed. Not scaled: a lump sum need not be linear.`,
           askSupplier: `What is the total for ${billed} pcs?`,
         });
-        return { amountInr: null, status: "unknown", explanation: `Lump sum is for ${p.forQuantity} pcs, not ${billed}` };
+        return { amountInr: null, status: "unknown", explanation: `Lump sum is for ${qty} pcs, not ${billed}` };
       }
       return {
-        amountInr: Math.round(toPaise(p.totalInr.value) / p.forQuantity) / 100,
-        status: p.totalInr.status,
-        explanation: `${fmt(p.totalInr.value)} ÷ ${p.forQuantity} pcs`,
+        amountInr: Math.round(toPaise(amount.value) / qty) / 100,
+        status: worstStatus(amount.status, basisStatus, p.forQuantity.status),
+        explanation: `${fmt(amount.value)} ÷ ${qty} pcs`,
       };
     }
   }
 }
 
-function priceUnknown(flags: Flag[], explanation: string, askSupplier = "What is your rate per piece?") {
-  flags.push({ code: "PRICE_UNKNOWN", field: "price", severity: "blocker", message: explanation, askSupplier });
+function priceUnknown(flags: Flag[], code: FlagCode, explanation: string, askSupplier: string) {
+  flags.push({ code, field: "price", severity: "blocker", message: explanation, askSupplier });
   return { amountInr: null, status: "unknown" as const, explanation };
 }
 

@@ -5,6 +5,11 @@
  * - only the other reading's cues → the model misread it; corrected to what the text says.
  * - both readings' cues → the quote contradicts itself; the value becomes unknown.
  * - neither → the reading is the model's interpretation; a confirmed value is downgraded.
+ * - only this reading's cues, in the cited words themselves, while the model marked it an
+ *   interpretation → the supplier stated it ("+ GST" is GST extra): confirmed, for GST and freight
+ *   only, and only when nothing else in the value (a GST rate, a freight amount) is unverified and
+ *   the sentence has no approximate, vague or conditional wording ("free delivery within city
+ *   limits" stays an interpretation; `certainty` makes sure its note names the condition).
  */
 import type { CueSet } from "../lexicon";
 import { LEXICON } from "../lexicon";
@@ -21,6 +26,11 @@ interface ReadingSpec<A extends string, B extends string> {
   current(value: unknown): A | B;
   /** The value rewritten to the other reading, using only what the text says. */
   rewrite(value: unknown, to: A | B, tokens: string[]): unknown;
+  /**
+   * When set, an interpretation is confirmed if the cited words state this reading outright and
+   * `stated(value, tokens)` holds (every other part of the value is in those words, or absent).
+   */
+  stated?(value: unknown, tokens: string[]): boolean;
 }
 
 function readingRule<A extends string, B extends string>(spec: ReadingSpec<A, B>): FactRule {
@@ -28,7 +38,8 @@ function readingRule<A extends string, B extends string>(spec: ReadingSpec<A, B>
     id: spec.id,
     appliesTo: (path) => path === spec.path,
     check({ path, fact, source, where }) {
-      let tokens = clauseTokens(source, where);
+      const cited = clauseTokens(source, where);
+      let tokens = cited;
       let saysA = hasCue(tokens, spec.a.cues);
       let saysB = hasCue(tokens, spec.b.cues);
       if (!saysA && !saysB && where) {
@@ -66,6 +77,28 @@ function readingRule<A extends string, B extends string>(spec: ReadingSpec<A, B>
           ],
         };
       }
+      if (
+        textSays &&
+        spec.stated &&
+        fact.status === "estimated" &&
+        fact.basis === "interpretation" &&
+        hasCue(cited, textSays.cues) &&
+        !hedged(where?.segment.tokens ?? cited, where?.clauses.some((c) => c.conditional) ?? false) &&
+        !hasCue(cited, (textSays === spec.a ? spec.b : spec.a).cues) &&
+        spec.stated(fact.value, cited)
+      ) {
+        return {
+          fact: { status: "confirmed", value: fact.value, ...(fact.source ? { source: fact.source } : {}) },
+          issues: [
+            {
+              code: "READING_STATED_IN_TEXT",
+              path,
+              message: `Marked an interpretation, but "${fact.source}" states ${textSays.describe} outright ("${findCue(cited, textSays.cues)}"); confirmed`,
+              discarded: { basis: fact.basis, note: fact.note },
+            },
+          ],
+        };
+      }
       if (!textSays && fact.status === "confirmed") {
         return {
           fact: downgrade(fact, "interpretation", `No wording states ${spec.label} outright`),
@@ -81,6 +114,11 @@ function readingRule<A extends string, B extends string>(spec: ReadingSpec<A, B>
       return {};
     },
   };
+}
+
+/** Wording that keeps a reading from being confirmed (the `certainty` rule's cues). */
+function hedged(sentence: string[], conditional: boolean): boolean {
+  return conditional || hasCue(sentence, LEXICON.approximate) || hasCue(sentence, LEXICON.vague);
 }
 
 type Obj = Record<string, unknown>;
@@ -103,6 +141,8 @@ export const gstReading = readingRule({
     const rate = percentIn(tokens);
     return to === "inclusive" ? { mode: "inclusive" } : rate === undefined ? { mode: "exclusive" } : { mode: "exclusive", ratePercent: rate };
   },
+  // A rate, if any, must be in the same words; "+ GST" alone confirms only "extra", never a rate.
+  stated: (v, tokens) => asObj(v).ratePercent === undefined || asObj(v).ratePercent === percentIn(tokens),
 });
 
 export const freightReading = readingRule({
@@ -114,6 +154,8 @@ export const freightReading = readingRule({
   current: (v) => (asObj(v).mode === "included" ? "included" : "extra"),
   // An amount is never invented: "freight extra" alone leaves the amount unstated.
   rewrite: (_v, to) => ({ mode: to }),
+  // An amount is checked elsewhere; only the bare "included" / "extra" reading is confirmed here.
+  stated: (v) => asObj(v).amountInr === undefined,
 });
 
 export const deliveryReading = readingRule({

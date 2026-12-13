@@ -1,21 +1,37 @@
 import { defineTool } from "eve/tools";
 import { z } from "zod";
-import { analyseStructured } from "../lib/quote/analyse";
-import { quotationSchema, requirementSchema } from "../lib/quote/schema";
+import { requirementSchema } from "../lib/quote/schema";
 
 export default defineTool({
   description: [
-    "Compare several suppliers' quotations for the buyer's requirement. Pass the quotations returned",
-    "by extract_quotation, unchanged. Returns, per supplier, the landed cost (confirmed, estimated and",
-    "unknown parts), the questions to ask that supplier, and a comparison grouped by how complete each",
-    "cost is. Incomplete totals are minimums; never present them as the full price or rank them against",
-    "complete ones. This is not a recommendation: explain the groups, then let the buyer decide.",
+    "Compare SAVED supplier quotations for the buyer's requirement. Reads each supplier's latest",
+    "saved quotation from the database (or only the suppliers named), recalculates the landed",
+    "cost (confirmed, estimated and unknown parts), the questions to ask each supplier, and a",
+    "comparison grouped by how complete each cost is. Never calls the extraction model: do not",
+    "re-extract quotes to compare them. Needs the requirement (at least the quantity); ask the",
+    "buyer if it is missing. Incomplete totals are minimums; never rank them against complete ones.",
   ].join(" "),
   inputSchema: z.object({
-    quotations: z.array(quotationSchema).min(1),
     requirement: requirementSchema,
+    suppliers: z.array(z.string().min(1)).optional().describe("Only these suppliers (names as saved). Default: every saved supplier"),
   }),
-  execute({ quotations, requirement }) {
-    return analyseStructured(quotations, requirement);
+  async execute({ requirement, suppliers }) {
+    const { withQuotationStore } = await import("../lib/store");
+    const { analyseSaved, comparisonView } = await import("../lib/saved-analysis");
+    return withQuotationStore((store) => {
+      const notFound: string[] = [];
+      const records = suppliers
+        ? suppliers.flatMap((name) => {
+            const found = store.list({ supplier: name, latestPerSupplier: true });
+            if (found.length === 0) notFound.push(name);
+            return found;
+          })
+        : store.list({ latestPerSupplier: true });
+      const unique = records.filter((r, i) => records.findIndex((x) => x.id === r.id) === i); // a name given twice
+      if (unique.length === 0) {
+        return { compared: 0, notFound, message: "No saved quotations to compare. Extract the supplier quotes first." };
+      }
+      return { compared: unique.length, notFound, ...comparisonView(analyseSaved(unique, requirement)) };
+    });
   },
 });

@@ -4,7 +4,7 @@
  * rules, not whether a real model reads Hinglish correctly (tests/live/ covers some of that).
  */
 import { describe, expect, it } from "vitest";
-import { check } from "./helpers";
+import { check, sourcedPrice } from "./helpers";
 
 describe("GST", () => {
   it("'GST alag se lagega' is GST extra", () => {
@@ -87,17 +87,17 @@ describe("dispatch vs delivery", () => {
 describe("conditions", () => {
   it("'agar 1000 lo toh ₹12' is not the main price", () => {
     const r = check("Agar 1000 lo toh ₹12 per piece, warna ₹14 per piece.", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 12, source: "toh ₹12 per piece" } };
+      q.pricing = sourcedPrice(12, "per_piece", "toh ₹12 per piece");
     });
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "unknown" } });
-    expect(r.codes).toEqual(["FROM_CONDITIONAL_OFFER@pricing.unitPriceInr"]);
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "unknown" } });
+    expect(r.codes).toEqual(["FROM_CONDITIONAL_OFFER@pricing.amountInr"]);
   });
 
   it("the unconditional ₹14 in the same sentence stays confirmed", () => {
     const r = check("Agar 1000 lo toh ₹12 per piece, warna ₹14 per piece.", (q) => {
-      q.pricing = { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 14, source: "warna ₹14 per piece" } };
+      q.pricing = sourcedPrice(14, "per_piece", "warna ₹14 per piece");
     });
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "confirmed", value: 14 } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "confirmed", value: 14 } });
     expect(r.quotation.conflicts).toEqual([]);
   });
 

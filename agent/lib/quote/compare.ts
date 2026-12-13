@@ -100,7 +100,7 @@ function toRow(entry: ComparisonEntry): SupplierRow {
   const terms = [
     ...cost.flags.filter((f) => TERM_FLAGS.has(f.code)).map((f) => f.message),
     ...quotation.inclusions.map((i) => `Includes ${i}`),
-    ...quotation.otherOffers.map((o) => `Other offer: ${o}`),
+    ...quotation.otherOffers.map((o) => `Other offer (not costed): ${o.wording}${o.condition ? ` [only if: ${o.condition}]` : ""}`),
   ];
   return {
     supplier: cost.supplier,

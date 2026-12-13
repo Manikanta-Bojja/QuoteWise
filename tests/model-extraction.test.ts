@@ -16,7 +16,7 @@ import { faithfulFields, scriptedModel, toModelQuote } from "./fixtures/scripted
 
 /** A flat reply where nothing is stated, to edit per test. */
 function blank(patch: Partial<ModelQuote> = {}): ModelQuote {
-  const m: Record<string, unknown> = { supplier: "", inclusions: [], other_offers: [], unclear: [], conflicts: [], payment: "", size: "" };
+  const m: Record<string, unknown> = { supplier: "", inclusions: [], other_offers: [], unclear: [], conflicts: [], payment: "", size: "", price_condition: "" };
   for (const f of ["price", "weight", "ply", "size", "qty", "moq", "gst", "freight", "delivery", "payment", "validity"]) {
     m[`${f}_status`] = "missing";
     m[`${f}_src`] = "";
@@ -40,9 +40,11 @@ describe("flat model-facing schema", () => {
   const json = z.toJSONSchema(modelQuoteSchema) as { properties: Record<string, Record<string, unknown>> };
   const props = Object.entries(json.properties);
 
-  it("is one level deep: only the two note lists hold (flat) objects", () => {
+  it("is one level deep: only the two note lists and the offer list hold (flat) objects", () => {
     const nested = props.filter(([, p]) => p.type === "object" || (p.type === "array" && (p.items as { type?: string }).type === "object"));
-    expect(nested.map(([k]) => k).sort()).toEqual(["conflicts", "unclear"]);
+    expect(nested.map(([k]) => k).sort()).toEqual(["conflicts", "other_offers", "unclear"]);
+    const offer = (json.properties.other_offers!.items as { properties: Record<string, { type?: unknown }> }).properties;
+    for (const [k, v] of Object.entries(offer)) expect(JSON.stringify(v.type), k).not.toContain("object");
   });
 
   it("has no numeric limits, formats, defaults or object unions", () => {
@@ -96,7 +98,7 @@ describe("missing values are never filled", () => {
     for (const f of [q.gst, q.freight, q.moq, q.delivery, q.paymentTerms, q.validityDays, q.quotedQuantity, q.spec.ply, q.spec.dimensions]) {
       expect(f).toEqual({ status: "unknown" });
     }
-    expect(q.pricing).toEqual({ basis: "per_piece", unitPriceInr: { status: "unknown" } });
+    expect(q.pricing).toEqual({ amountInr: { status: "unknown" }, basis: { status: "unknown" }, weightPerBoxKg: { status: "unknown" }, forQuantity: { status: "unknown" } });
     expect(r.issues).toEqual([]);
   });
 
@@ -118,9 +120,10 @@ describe("missing values are never filled", () => {
     expect(r.issues.map((i) => i.code)).toContain("MODEL_VALUE_OUT_OF_RANGE");
   });
 
-  it("a lump sum without its quantity → price unknown", async () => {
+  it("a lump sum without its quantity → figure kept, quantity and basis unknown (not costable)", async () => {
     const r = await ok(extract("₹6,500 all incl.", blank({ price_basis: "lump_sum", price: 6500, price_status: "stated", price_src: "₹6,500" })));
-    expect(r.quotation.pricing).toMatchObject({ basis: "per_piece", unitPriceInr: { status: "unknown" } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "confirmed", value: 6500 }, forQuantity: { status: "unknown" }, basis: { status: "unknown" } });
+    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_VALUE_MISSING@pricing.forQuantity", "BASIS_NOT_STATED@pricing.basis"]);
   });
 
   it("half a box size → unknown", async () => {
@@ -138,7 +141,7 @@ describe("missing values are never filled", () => {
 describe("invented numbers and readings (flat replies, then validation)", () => {
   it("a price not in the cited words → unknown", async () => {
     const r = await ok(extract("Rate ₹14/pc + GST 18%.", blank({ price_basis: "per_piece", price: 13, price_status: "stated", price_src: "₹14/pc" })));
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "unknown" } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "unknown" } });
     expect(r.issues.map((i) => i.code)).toContain("NUMBER_NOT_IN_SOURCE");
   });
 
@@ -160,17 +163,34 @@ describe("invented numbers and readings (flat replies, then validation)", () => 
   it("Hinglish conditional price taken as the main price → unknown", async () => {
     const text = "Rate 14 rupaye per piece. Agar 1000 lo toh 12 rupaye per piece.";
     const r = await ok(extract(text, blank({ price_basis: "per_piece", price: 12, price_status: "stated", price_src: "Agar 1000 lo toh 12 rupaye per piece" })));
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "unknown" } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "unknown" } });
     expect(r.issues.map((i) => i.code)).toContain("FROM_CONDITIONAL_OFFER");
   });
 
   it("Hinglish conditional kept as an other offer, main price confirmed", async () => {
     const text = "Rate 14 rupaye per piece. Agar 1000 lo toh 12 rupaye per piece.";
     const r = await ok(
-      extract(text, blank({ price_basis: "per_piece", price: 14, price_status: "stated", price_src: "Rate 14 rupaye per piece", other_offers: ["Agar 1000 lo toh 12 rupaye per piece"] })),
+      extract(
+        text,
+        blank({
+          price_basis: "per_piece", price: 14, price_status: "stated", price_src: "Rate 14 rupaye per piece",
+          other_offers: [{ words: "Agar 1000 lo toh 12 rupaye per piece", condition: "Agar 1000 lo", price: 12, price_basis: "per_piece", price_qty: null }],
+        }),
+      ),
     );
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "confirmed", value: 14 } });
-    expect(r.quotation.otherOffers).toEqual(["Agar 1000 lo toh 12 rupaye per piece"]);
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "confirmed", value: 14 }, basis: { status: "confirmed", value: "per_piece" } });
+    expect(r.quotation.otherOffers).toEqual([
+      {
+        wording: "Agar 1000 lo toh 12 rupaye per piece",
+        condition: "Agar 1000 lo",
+        price: {
+          amountInr: { status: "confirmed", value: 12, source: "Agar 1000 lo toh 12 rupaye per piece" },
+          basis: { status: "confirmed", value: "per_piece", source: "Agar 1000 lo toh 12 rupaye per piece" },
+          weightPerBoxKg: { status: "unknown" },
+          forQuantity: { status: "unknown" },
+        },
+      },
+    ]);
   });
 
   it("a contradiction the model resolved by choosing → unknown + conflict", async () => {
@@ -208,22 +228,37 @@ describe("invalid output", () => {
   it("a wrong enum value → that fact not stated, reported (seen live: price_basis \"interpreted\")", async () => {
     const reply = { ...blank({ price: 12, price_status: "interpreted", price_src: "rate 12 rupaye hai" }), price_basis: "interpreted" };
     const r = await ok(extract("rate 12 rupaye hai", JSON.stringify(reply) as never));
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "unknown" } });
-    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_FORMAT_FIXED@price_basis", "MODEL_VALUE_WITHOUT_STATUS@pricing"]);
+    // The figure is kept as the model read it; the invalid basis becomes unknown, never per piece.
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "estimated", value: 12 }, basis: { status: "unknown" } });
+    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_FORMAT_FIXED@price_basis"]);
   });
 
-  it("an absent status key → that fact not stated, even with a value (seen live: size_l_status)", async () => {
+  it("an absent status key → that fact not stated, even with a value", async () => {
     const { size_status: _s, ...rest } = blank({ size: "10x8x4", size_src: "10x8x4" });
-    const r = await ok(extract("Box 10x8x4.", JSON.stringify({ ...rest, size_l_status: "stated" }) as never));
+    const r = await ok(extract("Box 10x8x4.", JSON.stringify(rest) as never));
     expect(r.quotation.spec.dimensions.status).toBe("unknown");
     expect(r.issues.find((i) => i.path === "size_status")?.message).toContain("absent; treated as not stated");
   });
 
-  it("a malformed list item is dropped, the rest kept (seen live: kind \"missing\")", async () => {
-    const reply = { ...blank(), unclear: [{ field: "gst", kind: "missing", words: "x", question: "?" }] };
+  it("only one per-part size status (size_l_status) → size not stated", async () => {
+    const { size_status: _s, ...rest } = blank({ size: "10x8x4", size_src: "10x8x4" });
+    const r = await ok(extract("Box 10x8x4.", JSON.stringify({ ...rest, size_l_status: "stated" }) as never));
+    expect(r.quotation.spec.dimensions.status).toBe("unknown");
+    expect(r.issues.find((i) => i.path === "size_status")?.message).toContain("per-part values disagree");
+  });
+
+  it("an unclear item with an invalid kind keeps its wording as vague (seen live: kind \"missing\")", async () => {
+    const reply = { ...blank(), unclear: [{ field: "gst_rate", kind: "missing", words: "+ GST", question: "What is the GST rate?" }] };
+    const r = await ok(extract("Rate ₹15 per piece + GST.", JSON.stringify(reply) as never));
+    expect(r.quotation.ambiguities).toContainEqual({ field: "gst_rate", kind: "vague", wording: "+ GST", question: "What is the GST rate?" });
+    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_FORMAT_FIXED@unclear"]);
+  });
+
+  it("an unclear item without wording is still dropped", async () => {
+    const reply = { ...blank(), unclear: [{ field: "gst", kind: "vague", question: "?" }] };
     const r = await ok(extract("Rate ₹14/pc.", JSON.stringify(reply) as never));
     expect(r.quotation.ambiguities).toEqual([]);
-    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_FORMAT_FIXED@unclear"]);
+    expect(r.issues.find((i) => i.path === "unclear")?.message).toContain("dropped 1 malformed item");
   });
 
   it("a reply that mostly ignores the format is rejected", async () => {
@@ -248,12 +283,20 @@ describe("JSON format slips (seen from Gemma 4 live)", () => {
     expect(r.issues.map((i) => i.code)).toEqual(["MODEL_FORMAT_FIXED", "NUMBER_NOT_IN_SOURCE"]);
   });
 
-  it("text where a number belongs ('3 ply') → not stated, never guessed", async () => {
+  it("'3 ply' in the ply field is read as 3, reported, and still checked against the source", async () => {
     const reply = { ...blank({ ply_status: "stated", ply_src: "3 ply" }), ply: "3 ply" };
     const r = await ok(extract("3 ply box.", JSON.stringify(reply) as never));
-    expect(r.quotation.spec.ply.status).toBe("unknown");
-    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_FORMAT_FIXED@ply", "MODEL_VALUE_MISSING@spec.ply"]);
-    expect(r.issues[0]!.message).toContain("not a plain number");
+    expect(r.quotation.spec.ply).toEqual({ status: "confirmed", value: 3, source: "3 ply" });
+    expect(r.issues.map((i) => `${i.code}@${i.path}`)).toEqual(["MODEL_FORMAT_FIXED@ply"]);
+  });
+
+  it("text that is not one number with a fitting unit → not stated, never guessed", async () => {
+    for (const ply of ["3 or 5 ply", "missing", "3 kg", "approx 3"]) {
+      const reply = { ...blank({ ply_status: "stated", ply_src: "3 ply" }), ply };
+      const r = await ok(extract("3 ply box.", JSON.stringify(reply) as never));
+      expect(r.quotation.spec.ply.status, ply).toBe("unknown");
+      expect(r.issues[0]!.message, ply).toContain("not one number with a fitting unit");
+    }
   });
 
   it("a reply wrapped in a one-element array is unwrapped and reported", async () => {

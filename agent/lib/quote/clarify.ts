@@ -2,7 +2,8 @@
  * Clarification questions for one supplier, from three places:
  * 1. conflicts in the quote (always asked),
  * 2. ambiguous wording (quoted back to the supplier),
- * 3. calculator flags for missing or uncertain terms.
+ * 3. calculator flags for missing or uncertain terms (a price whose basis is unknown included),
+ * 4. alternative offers whose figure has no stated basis (asked, but never costed).
  * A generic flag question is dropped when a conflict or ambiguity already asks about that field
  * in the supplier's own words. Deterministic: no LLM.
  */
@@ -53,6 +54,9 @@ const REPLACEABLE: Set<FlagCode> = new Set([
 
 const MISSING: Set<FlagCode> = new Set([
   "PRICE_UNKNOWN",
+  "PRICE_BASIS_UNKNOWN",
+  "WEIGHT_UNKNOWN",
+  "LUMP_SUM_QUANTITY_UNKNOWN",
   "GST_UNKNOWN",
   "GST_RATE_UNKNOWN",
   "FREIGHT_UNKNOWN",
@@ -91,8 +95,19 @@ export function clarificationQuestions(quotation: Quotation, cost: LandedCostRes
     });
   }
 
+  for (const offer of quotation.otherOffers) {
+    const p = offer.price;
+    if (!p || p.amountInr.status === "unknown" || p.basis.status !== "unknown") continue;
+    const question = `You wrote "${offer.wording}". Is ₹${p.amountInr.value} per piece, per kg, or for the whole order?`;
+    if (seen.has(question)) continue;
+    seen.add(question);
+    // An alternative is not the main quote, so its answer does not change this landed cost.
+    out.push({ fields: ["price"], reason: "missing", question, affectsCost: false, wording: [offer.wording] });
+  }
+
+  // Questions that can change the landed cost first, then by field and reason.
   const rank = (q: ClarificationQuestion) =>
-    Math.min(...q.fields.map((f) => FIELD_ORDER.indexOf(f))) * 10 + REASON_ORDER.indexOf(q.reason);
+    (q.affectsCost ? 0 : 1000) + Math.min(...q.fields.map((f) => FIELD_ORDER.indexOf(f))) * 10 + REASON_ORDER.indexOf(q.reason);
   return out.sort((a, b) => rank(a) - rank(b));
 }
 

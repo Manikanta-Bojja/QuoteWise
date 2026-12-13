@@ -124,15 +124,16 @@ Use only what the quotation text says.
 - _src: the supplier's exact words that state the value, copied verbatim and short. Not translated, not paraphrased.
 - _note: for approx or interpreted, say why; for missing, may say what is missing; else "".
 - Never fill GST, freight, delivery time, ply, size, payment terms, minimum order or validity from typical practice.
-- Wording that depends on something ("depends on stock", "dekh lenge") is not a value: missing, and list it in "unclear".
-- A conditional offer ("agar 5-ply chahiye toh 19", "1000 lene pe 13", "only for orders above 1000") is not the main quote: put it in other_offers in the supplier's words and never use its price or spec for the main fields.
-- Do not assume a unit the supplier did not write: "rate 12 rupaye" does not say per piece, so price_status "interpreted".
+- Wording that depends on something ("subject to availability", "dekh lenge") is not a value: missing, and list it in "unclear".
+- price is the figure the supplier wrote; price_basis says what it is for, only if the words say so: per_piece ("/pc", "per box", "each"), per_kg ("per kg"), lump_sum (a total for a stated quantity, with price_qty). If the words do not say, price keeps the figure and price_basis is "missing". Never assume per piece.
+- If the main price applies only under a condition ("for orders above 2000"), copy those words into price_condition.
+- An alternative or conditional offer beside the main quote ("agar double wall chahiye toh 24", "2000 lene pe 11", "only for orders above 1000") is not the main quote: put it in other_offers with its words, its condition, and its own price, price_basis and price_qty, and never use its price or spec for the main fields.
 - List every vague, approximate or conditional phrase in "unclear" with field, kind ("approximate", "vague" or "conditional"), the exact words and a short polite question for the supplier.
 - If the quote contradicts itself (GST both included and extra, two different rates, two delivery times), do not choose: set that fact missing and add a "conflicts" entry quoting each statement verbatim, with a question.
 
 Return one JSON object (not an array) with exactly these keys and no others:
 ${modelKeyList()}
-Amounts are plain numbers (₹6,500 → 6500).
+Amounts are plain numbers (₹2,400 → 2400).
 
 The text may mix Hindi and English: din = days, rupaye = rupees, kam = less, agar = if, chahiye = needed, toh = then, alag = separate (extra), lagega = will be charged, ke saath / sahit = including, bhada / kiraya = freight, lagbhag = about, bhej denge = will dispatch, pahunch jayega = will be delivered, dekh lenge = we will see.`;
 
@@ -206,7 +207,10 @@ export async function extractQuotation(rawText: string, options: ExtractOptions 
     return describeFailure(error, rawText);
   }
 
-  const { value, fixes, replaced } = prepareModelReply(reply);
+  const { value, fixes, replaced, rejected } = prepareModelReply(reply);
+  if (rejected) {
+    return { ok: false, stage: "schema_validation", message: `The model's reply cannot be used: ${rejected}.`, rawText, modelOutput: JSON.stringify(reply) };
+  }
   const checked = modelQuoteSchema.safeParse(value);
   if (!checked.success || replaced.length > MODEL_KEY_COUNT * MAX_REPLACED_SHARE) {
     return {

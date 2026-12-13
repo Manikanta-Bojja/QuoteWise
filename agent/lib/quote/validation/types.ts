@@ -9,6 +9,10 @@ export type ValidationIssueCode =
   | "FROM_CONDITIONAL_OFFER"
   | "CONTRADICTS_TEXT"
   | "UNSUPPORTED_READING"
+  | "READING_STATED_IN_TEXT"
+  | "BASIS_NOT_STATED"
+  | "OFFER_NOT_IN_TEXT"
+  | "CONDITION_NOT_IN_TEXT"
   | "HEDGED_WORDING"
   | "CONDITIONAL_TERMS"
   | "CONFLICTING_STATEMENTS"
@@ -74,13 +78,21 @@ export interface QuoteRule {
   };
 }
 
-export const PRICE_PATHS = ["pricing.unitPriceInr", "pricing.pricePerKgInr", "pricing.weightPerBoxKg", "pricing.totalInr"];
+/** The facts of one price, in checking order: the basis rule reads the quantity checked before it. */
+export const PRICE_PARTS = ["amountInr", "forQuantity", "weightPerBoxKg", "basis"] as const;
+const priceParts = (prefix: string) => PRICE_PARTS.map((p) => `${prefix}.${p}`);
+
+/** True for the facts of the main price or of an offer's price. */
+export const isPricePath = (path: string, part?: (typeof PRICE_PARTS)[number]) =>
+  /^(pricing|otherOffers\.\d+\.price)\.\w+$/.test(path) && (!part || path.endsWith(`.${part}`));
+/** True for the facts of an alternative offer. */
+export const isOfferPath = (path: string) => path.startsWith("otherOffers.");
 
 export const FACT_PATHS = [
   "spec.ply",
   "spec.dimensions",
   "quotedQuantity",
-  ...PRICE_PATHS,
+  ...priceParts("pricing"),
   "gst",
   "freight",
   "moq",
@@ -88,6 +100,11 @@ export const FACT_PATHS = [
   "paymentTerms",
   "validityDays",
 ];
+
+/** Every fact of a quotation: the fixed ones, then each offer's price facts. */
+export function factPaths(quotation: { otherOffers: { price?: unknown }[] }): string[] {
+  return [...FACT_PATHS, ...quotation.otherOffers.flatMap((o, i) => (o.price ? priceParts(`otherOffers.${i}.price`) : []))];
+}
 
 type Mutable = Record<string, unknown>;
 

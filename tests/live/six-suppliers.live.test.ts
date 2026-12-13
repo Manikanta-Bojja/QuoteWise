@@ -8,48 +8,10 @@
  */
 import { describe, expect, it } from "vitest";
 import { analyseQuotes } from "../../agent/lib/quote/analyse";
-import type { Quotation } from "../../agent/lib/quote/schema";
 import { challengeQuoteTexts } from "../fixtures/challenge-quote-texts";
 import { meenaRequirement } from "../fixtures/challenge-quotes";
 import { live, outputMode, rawRecorder, retry, save } from "./live-setup";
-
-const notConfirmed = (f: { status: string }) => expect(f.status).not.toBe("confirmed");
-
-const checks: Record<string, (q: Quotation) => void> = {
-  "Kaveri Packwell": (q) => {
-    expect(q.moq).toMatchObject({ status: "confirmed", value: 1000 });
-    expect(q.gst).toMatchObject({ value: { mode: "exclusive", ratePercent: 18 } });
-    expect(q.freight.status).toBe("unknown");
-  },
-  "Nilgiri Boxes": (q) => {
-    expect(q.gst).toMatchObject({ value: { mode: "inclusive" } });
-    expect(q.freight).toMatchObject({ status: "estimated", value: { mode: "extra" } });
-    expect(q.delivery).toMatchObject({ value: { kind: "dispatch" } });
-  },
-  "Arya Corrugators": (q) => {
-    expect(q.pricing).toMatchObject({ basis: "per_kg", weightPerBoxKg: { status: "estimated", value: 0.32 } });
-    notConfirmed(q.freight);
-    expect(q.delivery.status).toBe("unknown");
-  },
-  "Om Cartons": (q) => {
-    expect(q.pricing).toMatchObject({ basis: "lump_sum", forQuantity: 500, totalInr: { value: 6500 } });
-    notConfirmed(q.gst);
-    notConfirmed(q.freight);
-    expect(q.delivery.status).toBe("unknown");
-  },
-  "Sharma Traders": (q) => {
-    expect(q.pricing).toMatchObject({ basis: "per_piece", unitPriceInr: { value: 12 } });
-    notConfirmed(q.spec.ply);
-    expect(q.gst.status).toBe("unknown");
-    expect(q.otherOffers.join(" ")).toMatch(/19/);
-  },
-  "Pinnacle Pack Solutions": (q) => {
-    expect(q.gst).toMatchObject({ value: { mode: "exclusive" } });
-    expect(q.gst.status !== "unknown" && "ratePercent" in q.gst.value && q.gst.value.ratePercent).toBeFalsy();
-    expect(q.validityDays).toMatchObject({ value: 3 });
-    expect(q.freight.status).toBe("unknown");
-  },
-};
+import { checks } from "./six-checks";
 
 describe.skipIf(!live)("LIVE: six challenge quotes through the whole pipeline", () => {
   // Six calls, each up to 240 s, plus rate-limit waits.

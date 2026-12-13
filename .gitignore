@@ -10,3 +10,11 @@ dist
 .DS_Store
 *.tsbuildinfo
 tests/live/.results
+
+# Local QuoteWise database (default folder, and any SQLite file at a custom QUOTEWISE_DB_PATH)
+.quotewise
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

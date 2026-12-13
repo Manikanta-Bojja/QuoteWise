@@ -3,24 +3,28 @@
  *
  * Rules live in `rules/`, phrases in `lexicon.ts`. Order matters:
  * 1. conflicts (whole text): contradictory statements make a field unknown before anything else.
- * 2. fact rules, per fact: provenance → spec → price → GST/freight/delivery readings → certainty.
+ * 2. fact rules, per fact (main price and each offer's price included):
+ *    provenance → spec → price → basis → GST/freight/delivery readings → certainty.
  *    A rule that makes a fact unknown stops the rest for that fact.
- * 3. notes (whole text): ground the model's ambiguities/conflicts and add the ones it missed.
+ * 3. offers (whole text): offers and price conditions must be the supplier's words.
+ * 4. notes (whole text): ground the model's ambiguities/conflicts and add the ones it missed.
  */
 import type { QuotationFields } from "../schema";
 import { certainty } from "./rules/certainty";
+import { basis } from "./rules/basis";
 import { conflicts } from "./rules/conflicts";
 import { notes } from "./rules/notes";
+import { offers } from "./rules/offers";
 import { price } from "./rules/price";
 import { provenance } from "./rules/provenance";
 import { deliveryReading, freightReading, gstReading } from "./rules/readings";
 import { spec } from "./rules/spec";
 import { buildContext, locate, normalize } from "./text";
-import { type AnyFact, FACT_PATHS, type FactRule, getPath, type QuoteRule, setPath, type ValidationIssue } from "./types";
+import { type AnyFact, type FactRule, factPaths, getPath, type QuoteRule, setPath, type ValidationIssue } from "./types";
 
-export const FACT_RULES: FactRule[] = [provenance, spec, price, gstReading, freightReading, deliveryReading, certainty];
+export const FACT_RULES: FactRule[] = [provenance, spec, price, basis, gstReading, freightReading, deliveryReading, certainty];
 export const BEFORE: QuoteRule[] = [conflicts];
-export const AFTER: QuoteRule[] = [notes];
+export const AFTER: QuoteRule[] = [offers, notes];
 
 export interface ValidationResult {
   quotation: QuotationFields;
@@ -43,7 +47,7 @@ export function validateQuotation(draft: QuotationFields, rawText: string): Vali
 
   runQuoteRules(BEFORE);
 
-  for (const path of FACT_PATHS) {
+  for (const path of factPaths(quotation)) {
     let fact = getPath(quotation, path) as AnyFact | undefined;
     if (!fact || fact.status === "unknown") continue;
     const source = normalize(fact.source ?? "");

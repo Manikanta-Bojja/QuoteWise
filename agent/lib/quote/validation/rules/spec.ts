@@ -1,6 +1,6 @@
 /**
  * Specification: a ply must be written as "<n> ply", a size as "L x W x H", and neither may come
- * from a conditional offer ("agar 5-ply chahiye toh 19" describes the 5-ply option, not the
+ * from a conditional offer ("agar 5 ply chahiye toh 24" describes the 5-ply option, not the
  * main rate).
  */
 import { type FactRule, unknownBecause } from "../types";

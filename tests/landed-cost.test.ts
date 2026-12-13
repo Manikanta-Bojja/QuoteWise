@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { calculateLandedCost, type LandedCostResult, worstStatus } from "../agent/lib/quote/landed-cost";
 import { type Quotation, type QuotationInput, quotationSchema } from "../agent/lib/quote/schema";
 import { challengeQuotes, meenaRequirement } from "./fixtures/challenge-quotes";
+import { testPrice } from "./helpers";
 
 const bySupplier = (name: string) => {
   const quote = challengeQuotes.find((q) => q.supplier.name === name);
@@ -17,7 +18,7 @@ function quote(overrides: Partial<QuotationInput> = {}): Quotation {
     supplier: { name: "Test Supplier", channel: "other" },
     spec: { ply: { status: "unknown" }, dimensions: { status: "unknown" } },
     quotedQuantity: { status: "unknown" },
-    pricing: { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 10 } },
+    pricing: testPrice(10, "per_piece"),
     gst: { status: "confirmed", value: { mode: "inclusive" } },
     freight: { status: "confirmed", value: { mode: "included" } },
     moq: { status: "unknown" },
@@ -83,17 +84,22 @@ describe("challenge fixtures", () => {
     expect(codes(r)).not.toContain("MOQ_UNKNOWN");
   });
 
-  it("Sharma Traders: lowest rate, but 'rate 12 rupaye' is not stated per box, and GST, freight and ply unresolved", () => {
+  it("Sharma Traders: ₹12 is stated but not what it is for, so nothing is costed", () => {
     const r = bySupplier("Sharma Traders");
-    expect(line(r, "goods")).toMatchObject({ amountInr: 6000, status: "estimated" });
-    expect(r.totals).toMatchObject({ knownInr: 6000, isComplete: false });
-    expect(r.totals.unknownItems).toEqual(["gst", "freight"]);
-    expect(r.conditionalSavings).toEqual([
-      { description: "2% off the goods for cash payment", amountInr: 120, status: "estimated" },
-    ]);
-    expect(codes(r)).toEqual(
-      expect.arrayContaining(["GST_UNKNOWN", "FREIGHT_UNKNOWN", "SPEC_UNCONFIRMED", "CONDITIONAL_DISCOUNT"]),
-    );
+    expect(r.unitPrice).toMatchObject({ amountInr: null, status: "unknown" });
+    expect(r.unitPrice.explanation).toContain("₹12");
+    expect(line(r, "goods")).toMatchObject({ amountInr: null, status: "unknown" });
+    expect(r.totals).toMatchObject({ knownInr: 0, isComplete: false, status: "unknown" });
+    expect(r.totals.unknownItems).toEqual(["goods", "gst", "freight"]);
+    expect(r.costPerNeededBoxInr).toBeNull();
+    expect(r.conditionalSavings).toEqual([{ description: "2% off the goods for cash payment", amountInr: null, status: "unknown" }]);
+    expect(r.flags.find((f) => f.code === "PRICE_BASIS_UNKNOWN")).toMatchObject({
+      severity: "blocker",
+      askSupplier: "You quoted ₹12. Is that per piece, per kg, or for the whole order?",
+    });
+    expect(codes(r)).toEqual(expect.arrayContaining(["GST_UNKNOWN", "FREIGHT_UNKNOWN", "SPEC_UNCONFIRMED", "CONDITIONAL_DISCOUNT"]));
+    // The ₹19 alternative is never costed in place of the main price.
+    expect(JSON.stringify(r)).not.toContain("19");
   });
 
   it("freight extra with no amount is unknown, not zero", () => {
@@ -131,7 +137,7 @@ describe("edge cases", () => {
 
   it("does not scale a lump sum quoted for a different quantity", () => {
     const r = calculateLandedCost(
-      quote({ pricing: { basis: "lump_sum", totalInr: { status: "confirmed", value: 6500 }, forQuantity: 400 } }),
+      quote({ pricing: testPrice(6500, "lump_sum", { forQuantity: { status: "confirmed", value: 400 } }) }),
       need,
     );
     expect(line(r, "goods").amountInr).toBeNull();
@@ -143,7 +149,7 @@ describe("edge cases", () => {
   it("per-kg price without a weight leaves goods and GST unknown", () => {
     const r = calculateLandedCost(
       quote({
-        pricing: { basis: "per_kg", pricePerKgInr: { status: "confirmed", value: 42 }, weightPerBoxKg: { status: "unknown" } },
+        pricing: testPrice(42, "per_kg"),
         gst: { status: "confirmed", value: { mode: "exclusive", ratePercent: 18 } },
       }),
       need,
@@ -151,11 +157,11 @@ describe("edge cases", () => {
     expect(line(r, "goods").status).toBe("unknown");
     expect(line(r, "gst")).toMatchObject({ amountInr: null, status: "unknown" });
     expect(r.totals.knownInr).toBe(0);
-    expect(codes(r)).toContain("PRICE_UNKNOWN");
+    expect(r.flags.find((f) => f.code === "WEIGHT_UNKNOWN")).toMatchObject({ severity: "blocker", askSupplier: "What is the weight of one box in kg?" });
   });
 
   it("missing price is a blocker, not zero", () => {
-    const r = calculateLandedCost(quote({ pricing: { basis: "per_piece", unitPriceInr: { status: "unknown" } } }), need);
+    const r = calculateLandedCost(quote({ pricing: testPrice(undefined, "per_piece") }), need);
     expect(line(r, "goods").amountInr).toBeNull();
     expect(r.flags.find((f) => f.code === "PRICE_UNKNOWN")?.severity).toBe("blocker");
   });
@@ -206,7 +212,7 @@ describe("edge cases", () => {
   it("keeps paise exact", () => {
     const r = calculateLandedCost(
       quote({
-        pricing: { basis: "per_piece", unitPriceInr: { status: "confirmed", value: 13.33 } },
+        pricing: testPrice(13.33, "per_piece"),
         gst: { status: "confirmed", value: { mode: "exclusive", ratePercent: 18 } },
       }),
       { quantity: 3 },
@@ -228,7 +234,7 @@ describe("schema", () => {
   });
 
   it("rejects a negative price", () => {
-    expect(() => quote({ pricing: { basis: "per_piece", unitPriceInr: { status: "confirmed", value: -1 } } })).toThrow();
+    expect(() => quote({ pricing: testPrice(-1, "per_piece") })).toThrow();
   });
 
   it("drops a value given on an unknown field", () => {

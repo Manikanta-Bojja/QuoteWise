@@ -5,7 +5,7 @@ import { z } from "zod";
  *
  * - confirmed: the supplier stated it explicitly.
  * - estimated: not definite. `basis` says which kind:
- *   - approximate: the supplier gave a rough figure ("approx ₹900", "about 0.32 kg").
+ *   - approximate: the supplier gave a rough figure ("approx ₹700", "about 0.4 kg").
  *   - interpretation: the wording had to be read one way ("all incl." read as GST included).
  *   A `note` must say why.
  * - unknown: the quote does not say. Nothing is assumed in its place.
@@ -64,25 +64,49 @@ export const boxSpecSchema = z.object({
 });
 
 /**
- * How the price is expressed. Om Cartons quotes one figure for the whole lot,
- * so a lump sum is supported alongside per piece and per kg.
+ * What a quoted figure is for. Established only by the supplier's words ("/pc", "per kg",
+ * "₹2,400 for 200 boxes"); never assumed. Unknown means the figure cannot be costed yet.
  */
-export const pricingSchema = z.discriminatedUnion("basis", [
-  z.object({
-    basis: z.literal("per_piece"),
-    unitPriceInr: fact(positive),
-  }),
-  z.object({
-    basis: z.literal("per_kg"),
-    pricePerKgInr: fact(positive),
-    weightPerBoxKg: fact(positive),
-  }),
-  z.object({
-    basis: z.literal("lump_sum"),
-    totalInr: fact(positive),
-    forQuantity: z.number().int().positive().describe("Quantity the lump sum covers"),
-  }),
-]);
+export const priceBasisSchema = z.enum(["per_piece", "per_kg", "lump_sum"]);
+export type PriceBasis = z.infer<typeof priceBasisSchema>;
+
+/**
+ * A price, as independent facts, each with its own certainty and the supplier's words:
+ * - amountInr: the figure itself ("₹9", "approx ₹11"). Can be confirmed while the basis is not.
+ * - basis: per piece, per kg, or a lump sum. Unknown when the wording does not say.
+ * - weightPerBoxKg: needed only when the basis is per kg.
+ * - forQuantity: the quantity a lump sum covers; needed only when the basis is a lump sum.
+ * - condition: the supplier's words when this price applies only if something holds
+ *   ("agar 1000 lo toh", "for orders above 2000"). Absent for an unconditional price.
+ * The calculator costs a price only when every fact its basis needs is known.
+ */
+export const priceSchema = z.object({
+  amountInr: fact(positive),
+  basis: fact(priceBasisSchema),
+  weightPerBoxKg: fact(positive),
+  forQuantity: fact(z.number().int().positive()),
+  condition: z.string().min(1).optional().describe("Supplier's words for the condition, verbatim"),
+});
+export type Price = z.infer<typeof priceSchema>;
+
+/**
+ * An alternative the supplier offered beside the main quote ("agar double wall chahiye toh 24",
+ * "₹11 if you take 2000"). Kept separate: never costed as the main quotation.
+ */
+export const offerSchema = z.object({
+  wording: z.string().min(1).describe("Supplier's words for the offer, verbatim"),
+  condition: z.string().min(1).optional().describe("Supplier's words for when it applies, verbatim"),
+  price: priceSchema.optional().describe("The offer's price, when it has one"),
+});
+export type Offer = z.infer<typeof offerSchema>;
+
+/** A price where nothing is known: what a quote with no figure has. */
+export const UNKNOWN_PRICE: Price = {
+  amountInr: { status: "unknown" },
+  basis: { status: "unknown" },
+  weightPerBoxKg: { status: "unknown" },
+  forQuantity: { status: "unknown" },
+};
 
 export const gstSchema = fact(
   z.discriminatedUnion("mode", [
@@ -124,8 +148,8 @@ export const paymentTermsSchema = fact(
 /**
  * Supplier wording that needs clarifying before it can be relied on.
  * - approximate: a rough figure ("approx ₹900").
- * - vague: open to more than one reading ("all incl.", "depends on stock").
- * - conditional: applies only if something holds ("agar 5-ply chahiye", "within city limits").
+ * - vague: open to more than one reading ("all inclusive", "subject to availability").
+ * - conditional: applies only if something holds ("agar double wall chahiye", "outside the city").
  */
 export const ambiguityKindSchema = z.enum(["approximate", "vague", "conditional"]);
 
@@ -153,7 +177,7 @@ export const quotationFieldsSchema = z.object({
   }),
   spec: boxSpecSchema,
   quotedQuantity: fact(z.number().int().positive()),
-  pricing: pricingSchema,
+  pricing: priceSchema,
   gst: gstSchema,
   freight: freightSchema,
   moq: fact(z.number().int().positive()),
@@ -161,7 +185,7 @@ export const quotationFieldsSchema = z.object({
   paymentTerms: paymentTermsSchema,
   validityDays: fact(z.number().int().positive()),
   inclusions: z.array(z.string()).default([]).describe("Value-adds such as printing"),
-  otherOffers: z.array(z.string()).default([]).describe("Alternative offers not priced here"),
+  otherOffers: z.array(offerSchema).default([]).describe("Alternative offers, separate from the main price"),
   openQuestions: z.array(z.string()).default([]).describe("Questions already asked and not answered"),
   ambiguities: z.array(ambiguitySchema).default([]),
   conflicts: z.array(conflictSchema).default([]),

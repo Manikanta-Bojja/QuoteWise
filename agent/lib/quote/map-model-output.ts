@@ -62,33 +62,68 @@ export function mapModelOutput(m: ModelQuote, options: MapOptions = {}): { field
     if (value != null) issue("MODEL_FIELD_IGNORED", path, reason, value);
   };
 
-  // Pricing
-  let pricing: QuotationFields["pricing"];
-  const priceFact = (path: string) => fact(path, m.price, m.price_status, m.price_src, m.price_note, positive);
-  if (m.price_basis === "per_kg") {
-    pricing = {
-      basis: "per_kg",
-      pricePerKgInr: priceFact("pricing.pricePerKgInr") as never,
-      weightPerBoxKg: fact("pricing.weightPerBoxKg", m.weight, m.weight_status, m.weight_src, m.weight_note, positive) as never,
-    };
-  } else if (m.price_basis === "lump_sum") {
-    const qty = count.safeParse(m.price_qty);
-    if (qty.success) {
-      pricing = { basis: "lump_sum", totalInr: priceFact("pricing.totalInr") as never, forQuantity: qty.data };
-    } else {
-      issue("MODEL_VALUE_MISSING", "pricing.forQuantity", "Lump sum without the quantity it covers; price kept as unknown", m.price_qty);
-      pricing = { basis: "per_piece", unitPriceInr: { status: "unknown", note: "Lump sum given without the quantity it covers" } };
-    }
-  } else if (m.price_basis === "per_piece") {
-    pricing = { basis: "per_piece", unitPriceInr: priceFact("pricing.unitPriceInr") as never };
-  } else {
-    if (m.price != null && m.price_status !== "missing") {
-      issue("MODEL_VALUE_WITHOUT_STATUS", "pricing", "Model gave a price but no basis (per piece / per kg / lump sum); kept as unknown", m.price);
-    }
-    const why = m.price_note.trim();
-    pricing = { basis: "per_piece", unitPriceInr: why ? { status: "unknown", note: why } : { status: "unknown" } };
+  // Pricing: the figure and what it is for are separate facts. A basis the model did not give
+  // stays unknown (never per piece by default); `validation/` checks a given one against the words.
+  const pricing = priceFrom("pricing", {
+    amount: fact("pricing.amountInr", m.price, m.price_status, m.price_src, m.price_note, positive),
+    basis: m.price_basis,
+    qty: m.price_qty,
+    weight: () => fact("pricing.weightPerBoxKg", m.weight, m.weight_status, m.weight_src, m.weight_note, positive),
+    source: m.price_src,
+    condition: m.price_condition,
+  });
+
+  /** A price from its parts. Weight and lump-sum quantity are read only for the basis that needs them. */
+  function priceFrom(
+    path: string,
+    p: { amount: AnyFact; basis: string; qty: number | null; weight: () => AnyFact; source: string; condition: string },
+  ): QuotationFields["pricing"] {
+    const source = p.source.trim();
+    const cited = source ? { source } : {};
+    const basis: AnyFact =
+      p.basis === "missing"
+        ? p.amount.status === "unknown"
+          ? { status: "unknown" }
+          : { status: "unknown", note: "Not stated whether the price is per piece, per kg or for the whole order" }
+        : { status: "confirmed", value: p.basis, ...cited };
+    let forQuantity: AnyFact = { status: "unknown" };
+    if (p.basis === "lump_sum") {
+      const qty = count.safeParse(p.qty);
+      if (qty.success) forQuantity = { status: "confirmed", value: qty.data, ...cited };
+      else {
+        issue("MODEL_VALUE_MISSING", `${path}.forQuantity`, "Lump sum without the quantity it covers; quantity kept as unknown", p.qty);
+        forQuantity = { status: "unknown", note: "Lump sum given without the quantity it covers" };
+      }
+    } else ignore(`${path}.forQuantity`, p.qty, "A quantity is read only for a lump-sum price");
+    const weightPerBoxKg: AnyFact = p.basis === "per_kg" ? p.weight() : { status: "unknown" };
+    const condition = p.condition.trim();
+    return { amountInr: p.amount, basis, weightPerBoxKg, forQuantity, ...(condition ? { condition } : {}) } as QuotationFields["pricing"];
   }
   if (m.price_basis !== "per_kg") ignore("pricing.weightPerBoxKg", m.weight, "Weight only applies to per-kg pricing");
+
+  // Alternative offers: kept apart from the main price. An offer's figure is cited by its own words.
+  const otherOffers = m.other_offers.flatMap((o, i) => {
+    const wording = o.words.trim();
+    if (!wording) {
+      issue("MODEL_VALUE_MISSING", `otherOffers.${i}`, "Offer without its wording; dropped", o);
+      return [];
+    }
+    const condition = o.condition.trim();
+    const offer: QuotationFields["otherOffers"][number] = { wording, ...(condition ? { condition } : {}) };
+    if (o.price != null) {
+      offer.price = priceFrom(`otherOffers.${i}.price`, {
+        amount: fact(`otherOffers.${i}.price.amountInr`, o.price, "stated", wording, "", positive),
+        basis: o.price_basis,
+        qty: o.price_qty,
+        weight: () => ({ status: "unknown" }),
+        source: wording,
+        condition: "",
+      });
+    } else if (o.price_basis !== "missing" || o.price_qty != null) {
+      issue("MODEL_FIELD_IGNORED", `otherOffers.${i}.price`, "Offer basis or quantity without a price; ignored", o);
+    }
+    return [offer];
+  });
 
   // Size: "LxWxH" with all three sides, or nothing.
   const sizeMatch = SIZE.exec(m.size);
@@ -171,7 +206,7 @@ export function mapModelOutput(m: ModelQuote, options: MapOptions = {}): { field
     paymentTerms: fact("paymentTerms", paymentValue, m.payment_status, m.payment_src, m.payment_note, paymentCheck),
     validityDays: fact("validityDays", m.validity, m.validity_status, m.validity_src, m.validity_note, count),
     inclusions: m.inclusions.map((s) => s.trim()).filter(Boolean),
-    otherOffers: m.other_offers.map((s) => s.trim()).filter(Boolean),
+    otherOffers,
     openQuestions: [],
     ambiguities,
     conflicts,

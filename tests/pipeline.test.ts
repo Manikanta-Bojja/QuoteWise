@@ -33,12 +33,13 @@ describe("comparison", () => {
       ["Om Cartons", "complete_estimated"],
       ["Nilgiri Boxes", "complete_estimated"],
       ["Arya Corrugators", "complete_estimated"],
-      ["Sharma Traders", "incomplete"],
       ["Pinnacle Pack Solutions", "incomplete"],
       ["Kaveri Packwell", "incomplete"],
+      // ₹12 is stated but not what it is for: no cost at all, so it is not ranked as cheap.
+      ["Sharma Traders", "incomplete"],
     ]);
     expect(comparison.notes.join(" ")).toContain("Not a recommendation");
-    expect(comparison.notes.join(" ")).toContain("Sharma Traders looks cheaper");
+    expect(comparison.notes.join(" ")).not.toContain("Sharma Traders looks cheaper");
   });
 
   it("keeps known, estimated and unknown costs apart", async () => {
@@ -47,7 +48,7 @@ describe("comparison", () => {
     expect(rows["Nilgiri Boxes"]).toMatchObject({ confirmedInr: 6750, estimatedInr: 900, knownInr: 7650, unknownItems: [] });
     expect(rows["Arya Corrugators"]).toMatchObject({ confirmedInr: 0, estimatedInr: 7929.6, unknownItems: [] });
     expect(rows["Om Cartons"]).toMatchObject({ confirmedInr: 6500, estimatedInr: 0, estimatedItems: ["gst", "freight"] });
-    expect(rows["Sharma Traders"]).toMatchObject({ confirmedInr: 0, estimatedInr: 6000, unknownItems: ["gst", "freight"] });
+    expect(rows["Sharma Traders"]).toMatchObject({ confirmedInr: 0, estimatedInr: 0, knownInr: 0, unknownItems: ["goods", "gst", "freight"] });
     expect(rows["Pinnacle Pack Solutions"]).toMatchObject({ confirmedInr: 7500, unknownItems: ["gst", "freight"] });
   });
 

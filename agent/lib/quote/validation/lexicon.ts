@@ -44,6 +44,8 @@ export const LEXICON = {
   perPiece: cues("pc", "pcs", "piece*", "per box", "/ box", "nag", "per unit", "each", "har box"),
   /** A price per kilogram. */
   perKg: cues("kg", "kilo*"),
+  /** A price for the whole lot rather than per unit. */
+  lumpSum: cues("total", "lump sum", "lumpsum", "for the lot", "whole order", "kul", "sab ka", "poore order"),
   /** A rough figure. */
   approximate: cues(
     "approx*", "about", "around", "roughly", "nearly", "lagbhag", "takreeban", "kareeb", "karib",

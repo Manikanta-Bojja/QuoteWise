@@ -22,7 +22,7 @@ describe.skipIf(!live)("LIVE: Hinglish and contradictory quotes", () => {
 
   it("'agar 1000 lo toh 12' is not the main price", { timeout: 300_000 }, async () => {
     const q = await run("agar-1000", "Rate ₹14 per piece. Agar 1000 lo toh ₹12 per piece.");
-    expect(q.pricing).toMatchObject({ basis: "per_piece", unitPriceInr: { value: 14 } });
+    expect(q.pricing).toMatchObject({ amountInr: { value: 14 }, basis: { value: "per_piece" } });
   });
 
   it("'stock pe depend karta hai' leaves delivery unknown", { timeout: 300_000 }, async () => {

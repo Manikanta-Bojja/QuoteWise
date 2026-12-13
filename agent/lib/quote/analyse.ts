@@ -78,10 +78,10 @@ export async function analyseQuotes(inputs: QuoteInput[], requirement: Requireme
     };
     suppliers.push({ ok: true, supplier, quotation, issues: result.issues, ...assess(quotation, requirement) });
   }
-  return { suppliers, comparison: compare(suppliers, requirement) };
+  return { suppliers, comparison: compareAnalyses(suppliers, requirement) };
 }
 
-/** Compare quotations that are already structured (e.g. extracted earlier in the conversation). */
+/** Compare quotations that are already structured (fixtures, or a quotation the caller built). */
 export function analyseStructured(quotations: Quotation[], requirement: Requirement): Analysis {
   const suppliers: SupplierAnalysis[] = quotations.map((quotation) => ({
     ok: true,
@@ -90,10 +90,11 @@ export function analyseStructured(quotations: Quotation[], requirement: Requirem
     issues: [],
     ...assess(quotation, requirement),
   }));
-  return { suppliers, comparison: compare(suppliers, requirement) };
+  return { suppliers, comparison: compareAnalyses(suppliers, requirement) };
 }
 
-function compare(suppliers: SupplierAnalysis[], requirement: Requirement): Comparison {
+/** The comparison of analysed suppliers; failed ones become failed rows. */
+export function compareAnalyses(suppliers: SupplierAnalysis[], requirement: Requirement): Comparison {
   const entries: ComparisonEntry[] = suppliers.map((s) =>
     s.ok
       ? { quotation: s.quotation, cost: s.cost, questions: s.questions }

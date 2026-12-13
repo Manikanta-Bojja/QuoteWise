@@ -55,6 +55,8 @@ export function checkSmoke(result: ExtractionResult, rawText: string | undefined
     if (r.delivery !== "delivery") problems.push(`raw "delivery" is ${JSON.stringify(r.delivery)}, expected "delivery"`);
     if (r.weight !== null) problems.push(`raw "weight" is ${JSON.stringify(r.weight)}, expected null (not stated)`);
     if (r.validity !== null) problems.push(`raw "validity" is ${JSON.stringify(r.validity)}, expected null (not stated)`);
+    if (typeof r.price_condition !== "string") problems.push(`raw reply lacks key "price_condition"`);
+    if (!Array.isArray(r.other_offers) || r.other_offers.some((o) => typeof o !== "object")) problems.push(`raw "other_offers" is ${JSON.stringify(r.other_offers)}, expected a list of objects`);
   } else if (rawText !== undefined) {
     problems.push("raw reply is not a JSON object");
   } else {
@@ -73,14 +75,22 @@ export function checkSmoke(result: ExtractionResult, rawText: string | undefined
       if (JSON.stringify(a?.[k]) !== JSON.stringify(v)) problems.push(`${label}.${k} is ${JSON.stringify(a?.[k])}, expected ${JSON.stringify(v)}`);
     }
   };
-  expectFact("pricing", q.pricing, { basis: "per_piece" });
-  if (q.pricing.basis === "per_piece") expectFact("pricing.unitPriceInr", q.pricing.unitPriceInr, { value: 13 });
+  // The figure and its basis are separate facts; "13 rupaye per piece" states both.
+  expectFact("pricing.amountInr", q.pricing.amountInr, { status: "confirmed", value: 13 });
+  expectFact("pricing.basis", q.pricing.basis, { status: "confirmed", value: "per_piece" });
+  if (q.pricing.condition) problems.push(`main price has a condition "${q.pricing.condition}", expected none`);
   expectFact("gst", q.gst, { value: { mode: "exclusive" } });
   expectFact("spec.ply", q.spec.ply, { status: "confirmed", value: 3 });
   expectFact("spec.dimensions", q.spec.dimensions, { status: "confirmed", value: { lengthIn: 10, widthIn: 8, heightIn: 4 } });
   expectFact("delivery", q.delivery, { value: { kind: "delivery", minDays: 5, maxDays: 5 } });
   expectFact("validityDays", q.validityDays, { status: "unknown" });
   expectFact("freight", q.freight, { status: "unknown" });
-  if (!q.otherOffers.join(" ").includes("12")) problems.push(`otherOffers ${JSON.stringify(q.otherOffers)} lacks the conditional ₹12 offer`);
+  // The ₹12 for 1000 is an alternative with its own condition, never the main price.
+  const offer = q.otherOffers.find((o) => o.wording.includes("12"));
+  if (!offer) problems.push(`otherOffers ${JSON.stringify(q.otherOffers)} lacks the conditional ₹12 offer`);
+  else {
+    if (!offer.condition) problems.push(`the ₹12 offer has no condition: ${JSON.stringify(offer)}`);
+    if (offer.price && offer.price.amountInr.status !== "unknown" && offer.price.amountInr.value !== 12) problems.push(`the offer's figure is ${offer.price.amountInr.value}, expected 12`);
+  }
   return problems;
 }

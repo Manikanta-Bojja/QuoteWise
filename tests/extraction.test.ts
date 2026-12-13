@@ -78,7 +78,7 @@ describe("failures are visible", () => {
     assertOk(r);
     expect(r.quotation.gst.status).toBe("unknown");
     expect(r.quotation.moq.status).toBe("unknown");
-    expect(r.quotation.pricing).toMatchObject({ unitPriceInr: { status: "confirmed", value: 14 } });
+    expect(r.quotation.pricing).toMatchObject({ amountInr: { status: "confirmed", value: 14 }, basis: { status: "confirmed", value: "per_piece" } });
     expect(r.issues.filter((i) => i.code === "MODEL_FORMAT_FIXED").map((i) => i.path)).toEqual(["moq_status", "gst"]);
   });
 

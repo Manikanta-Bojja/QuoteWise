@@ -70,11 +70,18 @@ export const notes: QuoteRule = {
     for (const segment of ctx.segments) {
       const found = ambiguityFor(segment);
       if (!found) continue;
-      const covered = ambiguities.some((a) => {
+      const covering = ambiguities.filter((a) => {
         const w = normalize(a.wording);
         return segment.norm.includes(w) || w.includes(segment.norm);
       });
-      if (!covered) ambiguities.push(found);
+      if (covering.length === 0) ambiguities.push(found);
+      // A condition the model called "vague" ("within city") is kept as a condition; the
+      // model's own question is kept.
+      for (const a of covering) {
+        if (found.kind === "conditional" && a.kind === "vague" && segment.clauses.some((c) => c.conditional && normalize(c.text).includes(normalize(a.wording)))) {
+          a.kind = "conditional";
+        }
+      }
     }
 
     const conflicts: Conflict[] = quotation.conflicts.filter((c, i) => {

@@ -37,7 +37,8 @@ const goodReply = {
   delivery: "delivery", delivery_status: "stated", delivery_src: "Delivery 5 din mein", delivery_note: "", days_min: 5, days_max: 5,
   payment: "", payment_status: "missing", payment_src: "", payment_note: "", advance_pct: null, credit_days: null, cash_discount_pct: null,
   validity: null, validity_status: "missing", validity_src: "", validity_note: "",
-  inclusions: [], other_offers: ["Agar 1000 lo toh 12"], unclear: [], conflicts: [],
+  inclusions: [], unclear: [], conflicts: [], price_condition: "",
+  other_offers: [{ words: "Agar 1000 lo toh 12", condition: "Agar 1000 lo", price: 12, price_basis: "missing", price_qty: null }],
 };
 
 const googleText = (text: string) =>

@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import type { QuotationFields } from "../agent/lib/quote/schema";
 import { validateQuotation } from "../agent/lib/quote/validation";
-import { FACT_PATHS, getPath } from "../agent/lib/quote/validation/types";
+import { factPaths, getPath } from "../agent/lib/quote/validation/types";
 import { challengeQuoteTexts } from "./fixtures/challenge-quote-texts";
 import { challengeQuotes } from "./fixtures/challenge-quotes";
 
@@ -17,13 +17,14 @@ describe("fixtures match the supplier wording", () => {
       const { quotation, issues } = validateQuotation(fields as QuotationFields, text);
       expect(issues).toEqual([]);
       expect(quotation.conflicts).toEqual([]);
-      for (const path of FACT_PATHS) expect(getPath(quotation, path), path).toEqual(getPath(fixture, path));
+      for (const path of factPaths(fixture)) expect(getPath(quotation, path), path).toEqual(getPath(fixture, path));
+      expect(quotation.otherOffers).toEqual(fixture.otherOffers);
     });
   }
 
   it("no fixture claims a value the text does not support", () => {
     for (const q of challengeQuotes) {
-      for (const path of FACT_PATHS) {
+      for (const path of factPaths(q)) {
         const fact = getPath(q, path) as { status: string; source?: string } | undefined;
         if (fact && fact.status !== "unknown") expect(fact.source, `${q.supplier.name} ${path}`).toBeTruthy();
       }

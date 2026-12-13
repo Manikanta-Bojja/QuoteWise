@@ -8,7 +8,7 @@
  */
 import type { Conflict } from "../../schema";
 import { type CueSet, LEXICON } from "../lexicon";
-import { type Clause, hasCue, type TextContext } from "../text";
+import { type Clause, hasCue, normalize, type TextContext } from "../text";
 import { getPath, type QuoteRule, setPath, unknownBecause, type ValidationIssue } from "../types";
 
 type Issue = Omit<ValidationIssue, "rule">;
@@ -20,7 +20,7 @@ function unconditional(ctx: TextContext): Clause[] {
   return ctx.segments.flatMap((s) => s.clauses).filter((c) => !c.conditional);
 }
 
-/** Rupee amounts in a clause: "₹14", "rs 14", "12 rupaye". */
+/** Rupee amounts in a clause: "₹9", "rs 9", "9 rupaye". */
 function rupeeAmounts(tokens: string[]): number[] {
   const out: number[] = [];
   tokens.forEach((t, i) => {
@@ -73,9 +73,17 @@ export const conflicts: QuoteRule = {
     twoWay("freight", "freight", LEXICON.freightIncluded, LEXICON.freightExtra,
       "Your quote mentions delivery both as included and as extra. Which is correct for my order?");
 
+    // A declared alternative is not a second rate: its own condition must be in the quote, and the
+    // clause must be part of the offer's words.
+    const offerWords = quotation.otherOffers
+      .filter((o) => o.condition && ctx.norm.includes(normalize(o.condition)) && ctx.norm.includes(normalize(o.wording)))
+      .map((o) => normalize(o.wording));
+    const isOffer = (text: string) => offerWords.some((w) => w.includes(text) || text.includes(w));
+
     // Per-box prices: clauses about a rate per piece, not freight and not per kg.
     const priceClauses = clauses.filter(
       (c) =>
+        !isOffer(c.text) &&
         (hasCue(c.tokens, LEXICON.perPiece) || c.tokens.includes("rate")) &&
         !hasCue(c.tokens, LEXICON.perKg) &&
         !hasCue(c.tokens, LEXICON.freightExtra) &&
@@ -88,7 +96,7 @@ export const conflicts: QuoteRule = {
     if (prices.length > 1) {
       record(
         "price",
-        quotation.pricing.basis === "per_piece" ? "pricing.unitPriceInr" : undefined,
+        "pricing.amountInr",
         prices.map((p) => p.clause.text),
         `Your quote gives more than one rate (${prices.map((p) => `₹${p.amount}`).join(", ")}). Which rate applies to my order?`,
       );

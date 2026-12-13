@@ -29,9 +29,10 @@ const fact = <K extends string, V extends z.ZodType>(name: K, value: V) =>
 
 export const modelQuoteSchema = z.object({
   supplier: z.string().describe('supplier name as written; "" if not in the text'),
-  price_basis: z.enum(["per_piece", "per_kg", "lump_sum", "missing"]),
-  ...fact("price", num("rupees per piece, per kg, or the lump-sum total")),
+  price_basis: z.enum(["per_piece", "per_kg", "lump_sum", "missing"]).describe('only if the words say it; else "missing"'),
+  ...fact("price", num("the main price figure as written, whatever its unit")),
   price_qty: num("quantity a lump-sum total covers"),
+  price_condition: z.string().describe('words limiting when the main price applies; "" if unconditional'),
   ...fact("weight", num("kg per box, for per_kg pricing")),
   ...fact("ply", num("ply of the quoted box")),
   ...fact("size", z.string().describe('box size in inches as "LxWxH", e.g. "10x8x4"; "" if not stated')),
@@ -50,7 +51,17 @@ export const modelQuoteSchema = z.object({
   cash_discount_pct: num("cash discount percent, only if written"),
   ...fact("validity", num("days the quote is valid")),
   inclusions: z.array(z.string()).describe("extras included in the price, e.g. printing"),
-  other_offers: z.array(z.string()).describe("conditional or alternative offers, in the supplier's words"),
+  other_offers: z
+    .array(
+      z.object({
+        words: z.string().describe("the offer, supplier's exact words"),
+        condition: z.string().describe('words saying when it applies; "" if none'),
+        price: num("the offer's price figure"),
+        price_basis: z.enum(["per_piece", "per_kg", "lump_sum", "missing"]),
+        price_qty: num("quantity a lump-sum offer covers"),
+      }),
+    )
+    .describe("alternative or conditional offers, separate from the main price"),
   unclear: z
     .array(
       z.object({
@@ -100,7 +111,48 @@ function describeType(s: z.ZodType): string {
   return "value";
 }
 
-const PLAIN_NUMBER = /^\s*-?\d+(?:\.\d+)?\s*$/;
+/**
+ * Text the model may put where a number belongs, read only when it is ONE number with a unit
+ * that fits the key ("3 ply" for ply, "₹2,400" for price, "18%" for a percent). Anything else
+ * ("approx 900", "4-5", "3 or 5 ply", "missing") is not read: the key becomes not stated.
+ * Whether the number is right is still checked against the supplier's words in `validation/`.
+ */
+const NUMBER = String.raw`(\d{1,3}(?:,\d{2,3})+|\d+)(?:\.(\d+))?`;
+const RUPEES = String.raw`(?:₹|rs\.?|inr|rupees?|rupaye)?`;
+const unit = (prefix: string, suffix: string) => new RegExp(String.raw`^\s*${prefix}\s*${NUMBER}\s*${suffix}\s*$`, "i");
+const DAYS = String.raw`(?:days?|din)?`;
+const PLAIN = unit("", "");
+const NUMBER_TEXT: Record<string, RegExp> = {
+  price: unit(RUPEES, String.raw`(?:\/-)?`),
+  freight_amount: unit(RUPEES, String.raw`(?:\/-)?`),
+  ply: unit("", String.raw`(?:-?\s*ply)?`),
+  weight: unit("", String.raw`(?:kg|kgs)?`),
+  gst_rate: unit("", "%?"),
+  advance_pct: unit("", "%?"),
+  cash_discount_pct: unit("", "%?"),
+  days_min: unit("", DAYS),
+  days_max: unit("", DAYS),
+  credit_days: unit("", DAYS),
+  validity: unit("", DAYS),
+  qty: unit("", String.raw`(?:pcs|pieces?|boxes|box|nos?)?`),
+  moq: unit("", String.raw`(?:pcs|pieces?|boxes|box|nos?)?`),
+  price_qty: unit("", String.raw`(?:pcs|pieces?|boxes|box|nos?)?`),
+};
+
+/** Reads `v` as one number with a unit that fits `key`; null when it is anything else. */
+export function readNumberText(key: string, v: string): number | null {
+  const m = (NUMBER_TEXT[key] ?? PLAIN).exec(v);
+  if (!m) return null;
+  return Number(`${m[1]!.replace(/,/g, "")}${m[2] ? `.${m[2]}` : ""}`);
+}
+
+/**
+ * Key names the model was asked for in live run 1 (before the naming rule), and how they map to
+ * today's keys. Only these exact names are accepted; nothing else is guessed from a key name.
+ */
+const LEGACY_KEYS: Record<string, string> = { weight_kg: "weight", delivery_kind: "delivery", validity_days: "validity" };
+const SIZE_PARTS = ["size_l", "size_w", "size_h"] as const;
+const FACT_SUFFIXES = ["_status", "_src", "_note"] as const;
 
 /** What a key holds when the model left it out or filled it badly: always "not stated". */
 function notStated(s: z.ZodType): unknown {
@@ -116,36 +168,92 @@ export interface PreparedReply {
   fixes: { key: string; message: string }[];
   /** Keys that were absent or invalid (replaced by "not stated"). */
   replaced: string[];
+  /** Set when the reply cannot be used at all (e.g. an array of several quotations). */
+  rejected?: string;
 }
 
 /**
  * Brings a raw model reply into the flat schema's shape before the Zod check. Every change is
- * reported, and none supplies a value: anything absent or unreadable becomes "not stated".
- * - a reply wrapped in a one-element array (`[{...}]`) → the object inside;
- * - a number written as a plain numeric string ("3") → 3;
- * - text where a number belongs ("3 ply", "approx 900") → null (not a guessed number);
- * - a single string where a list of strings belongs → [string]; "" → [];
- * - a list item that is malformed → dropped;
- * - a key that is absent or has a wrong type / enum value → "not stated";
- * - keys the schema does not have → dropped.
+ * reported, and none supplies a value: anything absent, unreadable or inconsistent becomes
+ * "not stated", field by field. All cases below were seen in real Gemma 4 replies.
+ * - A one-element array (`[{...}]`) → the object inside. Any other array (several quotations,
+ *   or none) is rejected: we never pick one.
+ * - Legacy key names from live run 1 (`weight_kg`, `delivery_kind`, `validity_days`, and size as
+ *   `size_l`/`size_w`/`size_h`) → today's keys, with their `_status`/`_src`/`_note`. A per-part
+ *   size status/source must agree across all three parts, else the size is not stated. If the
+ *   current key is also present with a different value, the field is not stated.
+ * - Text where a number belongs: read only if it is one number with a fitting unit ("3 ply" → 3,
+ *   "₹2,400" → 2400); otherwise null ("missing", "approx 900", "4-5").
+ * - A single string where a list of strings belongs → [string]; "" → [].
+ * - An `unclear` item with an invalid kind keeps its wording, as kind "vague" (the domain's
+ *   default); other malformed list items are dropped.
+ * - A key that is absent, or has a wrong type / enum value (`price_basis: "interpreted"`) → not stated.
+ * - Keys the schema does not have (`price_basis_status`, `gst_rate_src`, …) → dropped.
  * Whether a remaining value is right is decided later, against the supplier's words.
  */
 export function prepareModelReply(raw: unknown): PreparedReply {
   const fixes: PreparedReply["fixes"] = [];
   const replaced: string[] = [];
   let obj = raw;
-  if (Array.isArray(obj) && obj.length === 1 && isRecord(obj[0])) {
-    obj = obj[0];
-    fixes.push({ key: "(reply)", message: "reply was a one-element array; used the object inside" });
+  if (Array.isArray(obj)) {
+    if (obj.length === 1 && isRecord(obj[0])) {
+      obj = obj[0];
+      fixes.push({ key: "(reply)", message: "reply was a one-element array; used the object inside" });
+    } else {
+      return { value: raw, fixes, replaced, rejected: `reply is an array of ${obj.length} items, not one quotation; not choosing one` };
+    }
   }
-  if (!isRecord(obj)) return { value: obj, fixes, replaced };
+  if (!isRecord(obj)) return { value: obj, fixes, replaced, rejected: "reply is not a JSON object" };
+  const input: Record<string, unknown> = { ...obj };
+  const consumed = new Set<string>();
+
+  // Legacy names → current names, only where the current key is absent or agrees.
+  const adopt = (from: string, to: string, value: unknown) => {
+    consumed.add(from);
+    if (value === undefined) return;
+    if (to in obj && JSON.stringify(obj[to]) !== JSON.stringify(value)) {
+      input[to] = undefined; // contradictory: neither is used
+      fixes.push({ key: to, message: `"${from}" (${JSON.stringify(value)}) and "${to}" (${JSON.stringify(obj[to])}) disagree; treated as not stated` });
+      return;
+    }
+    if (!(to in obj)) {
+      input[to] = value;
+      fixes.push({ key: to, message: `read from legacy key "${from}"` });
+    }
+  };
+  for (const [old, now] of Object.entries(LEGACY_KEYS)) {
+    if (!(old in obj) && !FACT_SUFFIXES.some((s) => `${old}${s}` in obj)) continue;
+    adopt(old, now, obj[old]);
+    for (const s of FACT_SUFFIXES) adopt(`${old}${s}`, `${now}${s}`, obj[`${old}${s}`]);
+  }
+  if (SIZE_PARTS.some((p) => p in obj || `${p}_status` in obj)) {
+    const parts = SIZE_PARTS.map((p) => obj[p]);
+    for (const p of SIZE_PARTS) consumed.add(p);
+    if (parts.some((v) => v !== undefined && v !== null)) {
+      // All three sides as plain numbers, or no size at all: a partial size is not a size.
+      const sides = parts.map((v) => (typeof v === "number" ? v : typeof v === "string" ? readNumberText("size_side", v) : null));
+      adopt("size_l", "size", sides.every((n) => typeof n === "number" && n > 0) ? `${sides[0]}x${sides[1]}x${sides[2]}` : "");
+    }
+    for (const s of FACT_SUFFIXES) {
+      const values = SIZE_PARTS.map((p) => obj[`${p}${s}`]);
+      SIZE_PARTS.forEach((p) => consumed.add(`${p}${s}`));
+      if (values.every((v) => v === undefined)) continue;
+      if (values.every((v) => JSON.stringify(v) === JSON.stringify(values[0]))) {
+        adopt(`size_l${s}`, `size${s}`, values[0]);
+      } else {
+        // Disagreeing (or partly absent) per-part statuses / sources: the size is not stated.
+        input[`size${s}`] = s === "_status" ? "missing" : "";
+        fixes.push({ key: `size${s}`, message: `per-part values disagree (${values.map((v) => JSON.stringify(v) ?? "absent").join(", ")}); treated as not stated` });
+      }
+    }
+  }
 
   const out: Record<string, unknown> = {};
   for (const [key, schema] of Object.entries(SHAPE)) {
-    let v = obj[key];
+    let v = input[key];
     if (schema instanceof z.ZodNullable && typeof v === "string") {
-      const fixed = PLAIN_NUMBER.test(v) ? Number(v) : null;
-      fixes.push({ key, message: `${JSON.stringify(v)} → ${fixed}${fixed === null && v.trim() ? " (not a plain number; treated as not stated)" : ""}` });
+      const fixed = readNumberText(key, v);
+      fixes.push({ key, message: `${JSON.stringify(v)} → ${fixed}${fixed === null && v.trim() ? " (not one number with a fitting unit; treated as not stated)" : ""}` });
       v = fixed;
     }
     if (schema instanceof z.ZodArray) {
@@ -157,6 +265,8 @@ export function prepareModelReply(raw: unknown): PreparedReply {
         fixes.push({ key, message: `"" → []` });
         v = [];
       }
+      if (Array.isArray(v) && key === "unclear") v = v.map((item) => fixUnclearKind(item, fixes));
+      if (Array.isArray(v) && key === "other_offers") v = v.map((item) => offerFromText(item, fixes));
       if (Array.isArray(v)) {
         const element = schema.element as z.ZodType;
         const kept = v.filter((item) => element.safeParse(item).success);
@@ -172,9 +282,27 @@ export function prepareModelReply(raw: unknown): PreparedReply {
     }
     out[key] = v;
   }
-  const extra = Object.keys(obj).filter((k) => !(k in SHAPE));
+  const extra = Object.keys(obj).filter((k) => !(k in SHAPE) && !consumed.has(k));
   if (extra.length) fixes.push({ key: "(extra keys)", message: `dropped keys not in the schema: ${extra.join(", ")}` });
   return { value: out as Partial<Record<keyof Shape, unknown>>, fixes, replaced };
+}
+
+/** An offer given as plain text (the earlier format) keeps its words; nothing else is read from it. */
+function offerFromText(item: unknown, fixes: PreparedReply["fixes"]): unknown {
+  if (typeof item !== "string") return item;
+  if (!item.trim()) return item; // dropped as malformed below
+  fixes.push({ key: "other_offers", message: `offer as plain text ${JSON.stringify(item)}; kept as its words, with no price, basis or condition read from it` });
+  return { words: item, condition: "", price: null, price_basis: "missing", price_qty: null };
+}
+
+const UNCLEAR_KINDS = ["approximate", "vague", "conditional"];
+
+/** An `unclear` item whose kind is not one of ours keeps its wording as "vague". */
+function fixUnclearKind(item: unknown, fixes: PreparedReply["fixes"]): unknown {
+  if (!isRecord(item) || UNCLEAR_KINDS.includes(item.kind as string)) return item;
+  if (typeof item.words !== "string" || typeof item.question !== "string") return item;
+  fixes.push({ key: "unclear", message: `kind ${JSON.stringify(item.kind)} is not approximate/vague/conditional; kept as "vague": ${JSON.stringify(item.words)}` });
+  return { ...item, kind: "vague" };
 }
 
 /** More than this share of keys absent/invalid means the reply did not follow the format at all. */

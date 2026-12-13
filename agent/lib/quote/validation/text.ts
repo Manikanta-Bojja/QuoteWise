@@ -4,7 +4,7 @@
  */
 import { type Cue, type CueSet, LEXICON } from "./lexicon";
 
-/** Lower-case, unify quotes/dashes/spaces, drop thousands separators ("6,500" → "6500"). */
+/** Lower-case, unify quotes/dashes/spaces, drop thousands separators ("2,400" → "2400"). */
 export function normalize(text: string): string {
   return text
     .normalize("NFKC")
@@ -28,7 +28,7 @@ const WORD_NUMBERS: Record<string, number> = {
   ek: 1, teen: 3, paanch: 5, das: 10, bees: 20, tees: 30, sau: 100, hazaar: 1000,
 };
 
-/** Numbers written in a phrase: "₹6,500" → 6500, "4-5 din" → 4, 5, "three days" → 3. */
+/** Numbers written in a phrase: "₹2,400" → 2400, "4-5 din" → 4, 5, "three days" → 3. */
 export function numbersIn(text: string): number[] {
   return tokenize(normalize(text)).flatMap((t) => {
     if (/^[\d.]/.test(t)) return [Number.parseFloat(t)];
