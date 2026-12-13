@@ -20,13 +20,15 @@
     "test:live:six": "vitest run tests/live/six-suppliers.live.test.ts",
     "test:live:cases": "vitest run tests/live/cases.live.test.ts",
     "demo": "tsx scripts/demo-pipeline.ts",
-    "demo:saved": "tsx scripts/demo-saved.ts"
+    "demo:saved": "tsx scripts/demo-saved.ts",
+    "ingest-knowledge": "tsx scripts/ingest-knowledge.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.139",
     "@vercel/connect": "2.9.2",
     "ai": "^7.0.172",
     "eve": "^1.11.0",
+    "unstorage": "^2.0.0-beta.0",
     "zod": "4.6.7"
   },
   "devDependencies": {

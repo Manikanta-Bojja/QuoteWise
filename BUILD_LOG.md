@@ -1,5 +1,17 @@
 # QuoteWise Build Log
 
+## RAG subsystem (branch `feature/rag-subsystem`)
+
+Independent procurement knowledge retrieval. Does **not** change extraction, schema, landed-cost or comparison.
+
+- Curated markdown under `assets/knowledge/` (originally root `knowledge/`; see the bundling entry below) with source frontmatter (FEFCO/ISO/BIS, CGST Act, Incoterms 2020, Indian Contract Act, MSMED Act s.15, GeM/GSTIN).
+- `agent/lib/rag/`: load → heading chunk → embeddings → in-memory vectors → hybrid retrieve (cosine + lexical) with excerpt + URL on every hit.
+- Default embedder is local feature hashing (no extra dependency, `npm test` stays offline). Optional Google `gemini-embedding-001` via `QUOTEWISE_RAG_EMBEDDINGS=google`.
+- Eve tool `lookup_procurement_knowledge` is a thin wrapper, same pattern as the other tools.
+- Tests in `tests/rag/` (sample questions + fixture document + boundary check that RAG does not import `lib/quote`).
+- Docs: [docs/RAG.md](docs/RAG.md).
+
+
 ## What we are building
 
 QuoteWise is an [eve](https://eve.dev) agent for the hackathon problem "The Quote Chaos Agent". It takes messy supplier quotes (WhatsApp text, email, PDF, handwritten photo, Hinglish voice note, formal quotation) and turns them into a buying decision a small-business buyer can trust.
@@ -25,7 +37,7 @@ Judged on usefulness, judgement, fit of eve features, creativity, and README cla
 - Channel: default `eve` channel with `localDev()` auth (open on localhost only).
 - Runtime: Node >= 24 (scaffold said 26.x; relaxed to `>=24` because the local machine runs 24.14.1 and eve requires >=24).
 - Planned eve features (not built): tools for deterministic maths, a skill for procurement red flags, human-in-the-loop approval for outgoing messages, a schedule for follow-ups, evals to prove the comparison is right. We will only add what fits the problem.
-- Initially no database, RAG, OCR, or frontend. A SQLite database has since been added (see the log). RAG, OCR and a frontend are still not built; RAG is not integrated in this branch.
+- Initially no database, RAG, OCR, or frontend. A SQLite database has since been added for quotations, suppliers, procurements and message history (see the log). RAG was added later as `agent/lib/rag/` (in-memory vectors, not an external database) and merged into `integrate/procurement-rag` (see the integration entry at the end of the log). OCR and a frontend are still not built.
 - Money maths lives in plain TypeScript under `agent/lib/` (eve's place for agent-only helpers), independent of the LLM. The eve tool is a thin wrapper, so the same code is unit-tested directly.
 - Tests: Vitest (resolves the project's bundler-style imports without extra config).
 - Extraction calls the model from code with the AI SDK (`generateText` + `Output.object`), the same pattern eve's docs use for voice-note transcription; it uses the agent's model and credentials. A deterministic validation layer sits after the model, so "never guess" is enforced by code, not only by the prompt.
@@ -78,9 +90,12 @@ chaos_agent/
     tools/extract_quotation.ts     eve tool: one supplier message → new quotation or in-place revision, with history
     tools/compare_suppliers.ts     eve tool: compare the effective quotations, optionally of one procurement (no model call)
     tools/web_search.ts            disableTool(): removes eve's built-in web_search (Gemma rejects Google Search)
+    tools/lookup_procurement_knowledge.ts  eve tool: RAG lookup over the knowledge notes (excerpts + source URLs; no quote data)
+    lib/rag/                       RAG: load notes, chunk, embed (hashed or Google), in-memory index, hybrid retrieve
   scripts/
     demo-pipeline.ts               end-to-end demo on the six quotes (scripted or --live)
     replay-live.ts                 re-run saved real model replies through local code (no API)
+    ingest-knowledge.ts            RAG: build the index from assets/knowledge/ and print sample retrievals (hashed embedder)
     demo-saved.ts                  SCRIPTED: eve tools extract + save six quotes, compare from SQLite
   tests/
     fixtures/challenge-quotes.ts      the six suppliers as structured quotes + Meena's requirement
@@ -113,7 +128,11 @@ chaos_agent/
     extraction-log.test.ts            extraction request logs, network blocked
     duplicate-extraction.test.ts      duplicate protection, incl. the live Kaveri incident replayed; network blocked
     supplier-identity.test.ts         identity, revisions, history, procurements, migration (the 14 milestone scenarios); network blocked
+    rag/                              RAG chunking, retrieval, tool and bundled-asset loading tests (hashed embedder, offline)
     live/.results/                    saved live outputs (gitignored)
+  assets/knowledge/                RAG notes with source frontmatter; SOURCES.md is the bibliography (not indexed).
+                                   Nitro's default private server-assets folder: bundled into .output, never served
+  docs/RAG.md                      RAG design notes (from the RAG branch; see the integration entry for where it differs from the code)
   AGENTS.md / CLAUDE.md            eve-provided guidance for coding agents
   BUILD_LOG.md                     this file
   README.md                        short run instructions
@@ -150,7 +169,7 @@ Scripted and mocked checks replace the model or the network. They show that the 
 
 | What | Scripted / mocked | Live (real Gemma) |
 | --- | --- | --- |
-| Calculator, validation, questions, comparison | `npm test` 316/316 | n/a (no model involved) |
+| Calculator, validation, questions, comparison, RAG retrieval | `npm test` 342/342 | n/a (no model involved) |
 | Extraction with the flat schema, original key names | yes | **1 short Hinglish quote passed** (smoke run 1, 2026-12-12) |
 | Extraction with the current keys and the price model (`price_condition`, object `other_offers`) | yes | **not verified**: smoke 2 got a 503, smoke 3 got no answer in 300 s, the Sharma check got a 503. The unplanned live run of 2026-12-13 (see "Incident") had 2 replies parse (smoke, case `gst-alag`); not reviewed, so not counted |
 | Six challenge quotes | yes (faithful scripted replies) | **never passed**. Run 1: five replies, all rejected by the then-strict checks; Nilgiri had a headers timeout. Run 2: interrupted. Those five replies now pass locally as offline replays (`live-replies.test.ts`), which is not a new live run |
@@ -1336,3 +1355,126 @@ The extraction extension is the smallest one needed:
 
 **Not changed:** application code and tests. Nothing was run except reading files: the documentation describes code that was last verified by `npm test` 316/316, typecheck, `eve build` and `demo:saved` in the hardening entry above.
 
+### Integration: procurement + RAG merge (2026-12-13; no API calls)
+
+We merged `origin/feature/procurement-rag-improvements` into `integrate/procurement-rag`. The merge was already in progress. It was not aborted, reset or redone, and nothing is committed.
+
+**Conflicts resolved** by combining the procurement side (stage 2) with the RAG side (stage 3):
+
+| File | Resolution |
+|---|---|
+| `package.json` | Both scripts kept: `demo:saved` (ours) and `ingest-knowledge` (theirs). Our `test:live:sharma` is kept; the RAG branch had dropped it. Dependencies and devDependencies were identical on both sides and match the root entry of the merged `package-lock.json`. No new packages: RAG uses `ai` and `@ai-sdk/google`, already present. |
+| `agent/instructions.md` | All supplier identity, supplier id, procurement, revision, partial update, clarification, duplicate and comparison instructions kept unchanged. Added: a "which tool for what" table; a general rule to explain limitations instead of guessing (from theirs); and a `lookup_procurement_knowledge` section. That section covers: inputs; answering only from `hits` excerpts; naming each source (`title` + `sourceUrl`); saying so when `hits` is empty; never filling a supplier's unknowns from the notes; and keeping costing (quotation tools) apart from background (knowledge notes). |
+| `README.md` | All procurement documentation kept. Added: the `lookup_procurement_knowledge` tool; a "Procurement knowledge (RAG)" section (knowledge base format, pipeline, embeddings, tool input and output, ingestion check, tests); the `npm run ingest-knowledge` command; and the `QUOTEWISE_RAG_EMBEDDINGS` variable. Replaced the "RAG not in this branch" lines with RAG limitations. All of it was checked against `agent/lib/rag/*.ts`, the tool schema and the script. |
+| `BUILD_LOG.md` | Both histories kept. The RAG branch's "RAG subsystem" section at the top merged cleanly. The one conflicting architecture line now records both the database and the RAG module. The project tree and test count were updated, and this entry added. |
+
+**Where the RAG branch's docs differ from its code.** I documented the code; the RAG section at the top of this log and `docs/RAG.md` are kept as written.
+- The notes live in `knowledge/` at the project root, not `agent/knowledge/`.
+- The retrieval score is 0.4 × cosine + 0.3 × body word overlap + 0.3 × title/heading/topic overlap, with a minimum of 0.12. `docs/RAG.md` says 0.55 / 0.45.
+- `scripts/ingest-knowledge.ts` always uses the hashed embedder; `QUOTEWISE_RAG_EMBEDDINGS` affects only the tool's lookups. The script's own comment says otherwise.
+
+**Checks:**
+- No conflict markers remain in the four files.
+- `git diff --check` is clean for the working tree. In the index it flags one line in the incoming `docs/RAG.md`: a markdown hard line break (two trailing spaces), left as is.
+- `git status` shows no unmerged paths. `MERGE_HEAD` is still present, so the merge is ready for the user to commit.
+- All RAG files are present: `agent/lib/rag/` (7 files), the tool, `docs/RAG.md`, `knowledge/` (6 notes and `SOURCES.md`), `scripts/ingest-knowledge.ts`, and `tests/rag/` (3 test files and a fixture).
+
+**Results:**
+- `npm test`: 333/333 (20 files), including `tests/rag`. The RAG tests use the offline hashed embedder; `QUOTEWISE_RAG_EMBEDDINGS` was unset and is not `google` in `.env.local`.
+- `npm run typecheck` clean.
+- `.\node_modules\.bin\eve.cmd build` succeeds, and `lookup_procurement_knowledge` is in the discovery manifest.
+- `npm run demo:saved`: 6 extraction requests (scripted, no network) and 0 for comparisons.
+- No live tests and no Google calls. The real `.quotewise/quotewise.db` is unchanged (same sha256).
+
+**Open, from the RAG branch:**
+- The built server finds the notes at `<project>/knowledge`, relative to `.output/server/_chunks/`, and `eve build` does not copy them into `.output`. Running from this checkout works. A deployment that ships only `.output` would fail every lookup with "No knowledge markdown". The fix is to bundle the notes or configure the path; it is not made here, because this was a docs and conflict resolution only. *(Fixed in the next entry: the notes are now bundled as server assets.)*
+- Google embeddings and the RAG tool in a live conversation are untested.
+
+### RAG notes bundled into the build (2026-12-13; no API calls)
+
+**Problem.** The loader read the notes from `<project>/knowledge` (a path relative to the module, which in the bundle resolves outside `.output`), and `eve build` did not copy them. A deployment of `.output` alone failed every lookup with "No knowledge markdown".
+
+**Constraint found.** The task asked for Nitro's `serverAssets` "where compatible". eve 1.11 is not compatible with a project-level setting:
+- `toNitroConfig` in `node_modules/eve/dist/src/internal/nitro/host/create-host-nitro.js` builds the whole Nitro config: `rootDir` = project root, `serverDir: false`, `publicAssets: []`, `scanDirs: []`, and no `serverAssets`.
+- c12 looks for `nitro.config` only in `.eve/builds/<random>/nitro/`, which is new on every build.
+- `defineAgent({ build })` accepts only `externalDependencies`.
+- Nitro always adds one server-asset folder by default: `{ baseName: "server", dir: resolve(serverDir || rootDir, "assets") }` (`node_modules/nitro/dist/_chunks/nitro.mjs`). Under eve that is `<project>/assets/`.
+
+So the supported route is Nitro's default server-asset folder, and the notes moved there.
+
+**What changed:**
+| File | Change |
+|---|---|
+| `knowledge/` → `assets/knowledge/` | `git mv` of all 7 files. Byte-identical (sha256 checked before and after); frontmatter and bodies untouched. |
+| `agent/lib/rag/documents.ts` | `defaultKnowledgeDir()` now points at `assets/knowledge/` (module-relative, as before; no `process.cwd()`). Added `loadBundledKnowledge(storage)`, which reads keys `knowledge:<file>.md` with the same filter (top-level `*.md`, not `SOURCES.md`), order and `parseMarkdownDocument`; `loadKnowledge(dir?)`, which picks the source; `inNitroRuntime()` (`globalThis.__nitro__`); `nitroKnowledgeStorage()` (`await import("nitro/storage")` → `useStorage("assets:server")`); `knowledgeSource(dir?)`. `loadKnowledgeDir` is unchanged apart from sharing the file filter. |
+| `agent/lib/rag/retrieve.ts` | `ensureIndex` calls `await loadKnowledge(options.knowledgeDir)` and caches by `knowledgeSource(...)`. Chunking, embeddings, scoring, `topK` and `minScore` are unchanged. |
+| `agent/lib/rag/index.ts` | Exports the new loader functions and constants. |
+| `package.json`, `package-lock.json` | Added `unstorage@^2.0.0-beta.0`. Nitro's storage runtime imports it, and Nitro lists it only as a dev dependency with `autoInstall`. This is the range Nitro asks for (npm `latest`). Lockfile: one package added; npm recomputed `dev`/`devOptional` flags on others, with no version changes. |
+| `tests/rag/bundled-assets.test.ts` | 9 new tests, offline. |
+| `README.md`, `docs/RAG.md` | Paths, how the notes ship, limitations. `docs/RAG.md` also corrected to the real score weights (0.4 / 0.3 / 0.3, minimum 0.12). |
+
+**How it works at runtime.**
+- `eve build` turns each note into `.output/server/_virtual/<file>.md.mjs` (the text as a string). These are listed in `.output/server/_chunks/storage.mjs` as `server:knowledge:<file>.md`. That chunk is mounted at `/assets` in Nitro's storage. No `.md` file is in `.output`, and `.output/public` is empty.
+- Inside the built server, `loadKnowledge()` sees `globalThis.__nitro__`, imports `nitro/storage` (bundled to `./storage.mjs`), and reads `useStorage("assets:server")`, keys `knowledge:<file>.md`.
+- Outside Nitro (vitest, `npm run ingest-knowledge`), it reads `assets/knowledge/` relative to `documents.ts`. An explicit `knowledgeDir` still wins.
+
+**Tests added** (`tests/rag/bundled-assets.test.ts`):
+- the notes are in `assets/knowledge/`, with no root `knowledge/` and no `public/knowledge/`;
+- the asset base and prefix constants;
+- server-asset loading gives the same six documents, metadata and bodies as disk loading (`toEqual`);
+- `SOURCES.md`, nested keys and other folders are skipped, and byte values are decoded;
+- an empty bundle gives a clear error;
+- outside Nitro, loading works after `chdir` to another folder;
+- an explicit `knowledgeDir` wins even inside Nitro;
+- inside Nitro the source is the bundle;
+- hashed embeddings remain the default.
+
+**Checks:**
+| Check | Result |
+|---|---|
+| `npm test` | 342/342 (21 files) |
+| `npm run typecheck` | clean |
+| `.\node_modules\.bin\eve.cmd build` | succeeds; `lookup_procurement_knowledge` in the discovery manifest; 0 `.md` files in `.output`; `.output/public` empty |
+| `npm run demo:saved` | 6 extraction requests (scripted), 0 for comparisons. PowerShell shows `NativeCommandError` only for Node's SQLite ExperimentalWarning on stderr |
+| Real `.quotewise/quotewise.db` | unchanged (same sha256) |
+
+**Deployment smoke test.** The scripts are in the session scratchpad, not the repo.
+- *Setup.*
+  - `.output` was copied alone into a new temp folder, and the working directory was set there.
+  - Environment: `QUOTEWISE_RAG_EMBEDDINGS=hashed`, an empty `GOOGLE_GENERATIVE_AI_API_KEY`, and the DB and log paths inside the temp folder.
+  - Every `fs` read inside the source checkout was made to throw. A control read of `assets/knowledge/` was confirmed blocked first.
+  - The built `node-server.mjs` was imported with a test-only loader hook. The hook appended in memory only an export of the bundled `lookup_procurement_knowledge` and `retrieveKnowledge`; no file was changed.
+- *Results:*
+  - The server was in Nitro mode.
+  - `useStorage("assets:server").getKeys("knowledge")` listed all 7 files.
+  - Six tool calls each returned 3 hits with `hashed-v1`, the expected top document, and `sourceName` / `sourceUrl`:
+    - 3-ply vs 5-ply → corrugated-board-construction (0.527);
+    - GST → gst-for-quotations (0.775);
+    - freight → freight-and-delivery-terms (0.525);
+    - MOQ → moq-payment-validity (0.216);
+    - supplier GSTIN → supplier-evaluation (0.318);
+    - GSM → corrugated-dimensions-gsm-strength (0.467).
+  - All six documents appeared among retrieved hits.
+  - A nonsense query returned 0 hits and the "do not invent" note.
+  - 0 attempted reads of the source checkout.
+- *Not public.* The real server was started from the same `.output`-only folder (`node .output/server/index.mjs`) and stopped afterwards. `/` returned 200. Six guesses at a note URL returned 404, with no note text in any body:
+  - `/knowledge/…`
+  - `/assets/knowledge/…`
+  - `/server/knowledge/…`
+  - `/<file>.md`
+  - `/_virtual/…`
+  - `/_nitro/assets/…`
+- No chat turn and no model or Google call was made.
+
+**Limits:**
+- The smoke test called the tool directly, not through an agent conversation.
+- The route depends on Nitro's default `assets/` folder. A future eve that exposes `serverAssets`, or a Nitro that changes the default, should be checked against this smoke test.
+- `assets/knowledge/SOURCES.md` still mentions `agent/knowledge/*.md`; it was left byte-identical. *(Corrected in the next entry.)*
+
+### Docs: stale knowledge-folder references (2026-12-13; docs only)
+
+- `assets/knowledge/SOURCES.md`: the first paragraph now says `assets/knowledge/*.md` instead of `agent/knowledge/*.md`. This is the only change to any file in `assets/knowledge/`; the six notes are untouched.
+- `README.md`: removed the limitation bullet saying `SOURCES.md` was stale.
+- `BUILD_LOG.md`: the RAG subsystem summary at the top now names `assets/knowledge/`.
+- Left as written: the dated merge entry ("The notes live in `knowledge/` at the project root", "`knowledge/` (6 notes …)") and the bundling entry's move table. They describe the state at the time.
+- No code changed and nothing was run.
