@@ -39,6 +39,7 @@ const googleText = (text: string) =>
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "quotewise-tools-"));
   process.env.QUOTEWISE_DB_PATH = join(dir, "quotewise.db");
+  process.env.QUOTEWISE_LOG_DIR = join(dir, "logs"); // the tool's request log, never the real one
   requests = 0;
   replies = [];
   vi.stubGlobal("fetch", async () => {
@@ -51,6 +52,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.QUOTEWISE_DB_PATH;
+  delete process.env.QUOTEWISE_LOG_DIR;
   rmSync(dir, { recursive: true, force: true });
 });
 afterAll(() => {

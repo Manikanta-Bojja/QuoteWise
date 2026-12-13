@@ -65,6 +65,7 @@ Each run's result is saved in the same folder, so you can inspect or replay it w
 
 - `GOOGLE_GENERATIVE_AI_API_KEY`: Google AI Studio API key for the Gemini API. Used by the eve agent and by `extract_quotation`. Keep it in `.env.local` (gitignored), never in code.
 - `QUOTEWISE_DB_PATH` (optional): the SQLite database file. Default `.quotewise/quotewise.db` (gitignored).
+- `QUOTEWISE_LOG_DIR` (optional): where `extract_quotation` writes its request log, one JSONL line per model attempt event (`request_started`, `response_received`, `request_error`, `request_timeout`, `extraction_saved` with the quotation id). Default `.quotewise/logs/` (gitignored). No keys, prompts, quote text or replies are logged.
 
 ## Known limitations
 

@@ -6,8 +6,8 @@
  *   npm run demo:saved
  *
  * SCRIPTED: no network. `fetch` is replaced by hand-written faithful replies and counts every
- * request; a dummy key is set so the real key is never read. The database is a temporary file,
- * deleted at the end. Says nothing about real extraction accuracy.
+ * request; a dummy key is set so the real key is never read. The database and the request
+ * logs are in a temporary folder, deleted at the end. Says nothing about real extraction accuracy.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { join } from "node:path";
 process.env.GOOGLE_GENERATIVE_AI_API_KEY = "dummy-key-for-scripted-demo";
 const dir = mkdtempSync(join(tmpdir(), "quotewise-demo-"));
 process.env.QUOTEWISE_DB_PATH = join(dir, "quotewise.db");
+process.env.QUOTEWISE_LOG_DIR = join(dir, "logs"); // request logs go to the temporary folder too
 
 let requests = 0;
 const queue: string[] = [];

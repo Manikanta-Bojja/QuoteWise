@@ -22,9 +22,24 @@ export default defineTool({
   async execute({ text, supplierName, channel, requirement }, ctx) {
     const { withQuotationStore } = await import("../lib/store");
     const { extractAndSave, savedExtractionView } = await import("../lib/saved-analysis");
+    const { extractionRequestLog } = await import("../lib/extraction-log");
+    const { QUOTEWISE_MODEL_ID } = await import("../lib/model");
+    // Request-level log of this extraction's model calls (.quotewise/logs/, local only).
+    const log = extractionRequestLog({
+      model: QUOTEWISE_MODEL_ID,
+      sourceText: text,
+      supplierName,
+      eve: { sessionId: ctx.session?.id, turnId: ctx.session?.turn?.id, callId: ctx.callId },
+    });
     return withQuotationStore(async (store) => {
-      const record = await extractAndSave(store, { sourceText: text, supplierName, channel }, { abortSignal: ctx.abortSignal });
-      return savedExtractionView(record, requirement);
+      try {
+        const record = await extractAndSave(store, { sourceText: text, supplierName, channel }, { abortSignal: ctx.abortSignal, onModelEvent: log.record });
+        log.saved(record);
+        return savedExtractionView(record, requirement);
+      } catch (error) {
+        log.notSaved(error);
+        throw error;
+      }
     });
   },
 });

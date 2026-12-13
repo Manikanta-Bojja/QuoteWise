@@ -18,3 +18,5 @@ tests/live/.results
 *.db-shm
 *.sqlite
 *.sqlite3
+# QuoteWise extraction request logs (default .quotewise/logs/, or $QUOTEWISE_LOG_DIR)
+extraction-*.jsonl

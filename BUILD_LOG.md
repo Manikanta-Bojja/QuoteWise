@@ -70,9 +70,11 @@ chaos_agent/
     lib/quote/analyse.ts           pipeline: extract → validate → cost → questions → compare
     lib/store/                     SQLite storage only (node:sqlite): migrations, save/get/list/update
     lib/saved-analysis.ts          bridge: extractAndSave; analyse/compare saved quotes (no model); tool views
+    lib/extraction-log.ts          JSONL request log of extraction model calls (.quotewise/logs/)
     tools/calculate_landed_cost.ts eve tool wrapping the calculator
     tools/extract_quotation.ts     eve tool: extract one quote and save it (failures too)
     tools/compare_suppliers.ts     eve tool: compare the latest saved quotes (no model call)
+    tools/web_search.ts            disableTool(): removes eve's built-in web_search (Gemma rejects Google Search)
   scripts/
     demo-pipeline.ts               end-to-end demo on the six quotes (scripted or --live)
     replay-live.ts                 re-run saved real model replies through local code (no API)
@@ -105,6 +107,7 @@ chaos_agent/
     pricing-generality.test.ts        synthetic suppliers and pricing conventions (scripted)
     store.test.ts                     SQLite round trips, projections, updates, comparison from the database
     eve-tools.test.ts                 the eve tools on SQLite, fetch stubbed and counted
+    extraction-log.test.ts            extraction request logs, network blocked
     live/.results/                    saved live outputs (gitignored)
   AGENTS.md / CLAUDE.md            eve-provided guidance for coding agents
   BUILD_LOG.md                     this file
@@ -113,7 +116,7 @@ chaos_agent/
   package.json, tsconfig.json, .gitignore, .vercelignore
 ```
 
-Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `main`. Commits: `16fc2d3` checkpoint (all work up to the interrupted run 2), `2322d29` smoke-test safety and response logging, `fa48064` request timeout and request-start logging. Everything after that (hardening, audit, price model, storage, tools) is not yet committed.
+Folders to add when needed: `agent/skills/`, `agent/subagents/`, `agent/schedules/`, `evals/`. Git: branch `main`. Commits: `16fc2d3` checkpoint (all work up to the interrupted run 2), `2322d29` smoke-test safety and response logging, `fa48064` request timeout and request-start logging, `bf65b02` hardening, semantic audit, price model, SQLite storage and eve tools.
 
 ## Setup commands
 
@@ -142,7 +145,7 @@ Scripted and mocked checks replace the model or the network. They show that the 
 
 | What | Scripted / mocked | Live (real Gemma) |
 | --- | --- | --- |
-| Calculator, validation, questions, comparison | `npm test` 269/269 | n/a (no model involved) |
+| Calculator, validation, questions, comparison | `npm test` 283/283 | n/a (no model involved) |
 | Extraction with the flat schema, original key names | yes | **1 short Hinglish quote passed** (smoke run 1, 2026-12-12) |
 | Extraction with the current keys and the price model (`price_condition`, object `other_offers`) | yes | **not verified**: smoke 2 got a 503, smoke 3 got no answer in 300 s, the Sharma check got a 503 |
 | Six challenge quotes | yes (faithful scripted replies) | **never passed**. Run 1: five replies, all rejected by the then-strict checks; Nilgiri had a headers timeout. Run 2: interrupted. Those five replies now pass locally as offline replays (`live-replies.test.ts`), which is not a new live run |
@@ -173,6 +176,8 @@ Scripted and mocked checks replace the model or the network. They show that the 
 - Price model (no API calls made): a price's amount and basis are now independent facts. An unknown basis is never treated as per piece and blocks costing with a question. Alternative offers are structured (words, condition, own price) and never costed. `npm test` 233/233 (10 files). Typecheck clean. The Sharma fixture's ground truth changed: ₹12 confirmed, basis unknown, so it is no longer costed.
 - Live Sharma check of the price model (2026-12-13): ONE request; Google answered 503 "high demand" after 0.9 s. Not retried. No model output, so the new prompt and flat schema are still **unverified live**.
 - Database persistence (2026-12-13; no API calls): SQLite through `node:sqlite`, a storage module kept apart from the calculator and the eve tools, and comparison rerun from stored quotations without a model. `npm test` 258/258 (12 files). Typecheck clean. `eve build` OK.
+- Extraction request logs (2026-12-13; no API calls): `extract_quotation` writes one JSONL line per model attempt event (started / response / error / timeout) and links the extraction to its saved quotation id, under `.quotewise/logs/`. No keys, prompts, quote text or replies are logged. `npm test` 283/283 (15 files). Typecheck clean. `eve build` OK.
+- eve `web_search` disabled (2026-12-13; no API calls): Gemma rejected the Google Search tool eve attached to every step, costing one rejected call per step. Only that tool is removed; 9 tools remain, including the three QuoteWise tools. eve's own model retries (up to 5 attempts on a 503) cannot be bounded through public configuration. `npm test` 269/269, typecheck clean, `eve build` OK.
 - eve tools on the database (2026-12-13; no API calls): `extract_quotation` extracts and saves, failures included; `compare_suppliers` compares saved quotations with no model call; agent instructions rewritten. `npm test` 268/268 (13 files). Typecheck clean. `eve build` OK. `npm run demo:saved` makes 6 model requests to extract and 0 to compare.
 
 ## Pending work and next steps
@@ -870,4 +875,111 @@ At 1,000 boxes, Om drops to incomplete, because its lump sum covers 500 and is n
 - Re-sending the same quote saves a second record (the latest wins in comparison). There is no deduplication by text.
 - There's no tool yet to answer a supplier's question by updating a saved quote (`store.update` exists), to list saved quotes, or to delete them.
 - The tool's `unknown` list covers the main quote's facts. The offers' own unknowns show only inside `quotation.otherOffers`.
+
+### eve: built-in `web_search` disabled; eve's model retries examined (2026-12-13; no API calls)
+
+**What the eve log showed** (reported from a live `eve dev` session):
+1. Google answered `503` "high demand" for Gemma, and eve retried automatically.
+2. Every step logged `Combination of function and provider-defined tools is unsupported` and `Google Search requires Gemini 2.0 or newer`.
+
+**Cause of 2:**
+- eve 1.11.0 gives every agent a default set of tools, including the provider-managed `web_search`.
+- The docs say direct Google models before Gemini 3 don't get it. Our model, however, comes from `@ai-sdk/google`, so eve attached Google Search to Gemma anyway. Gemma accepts neither Google Search nor provider tools mixed with function tools.
+- eve's recovery layer (`execution/model-port/default-policies.js`, read only) then retries the step without `web_search`. So **every model step made one rejected call first**, which also adds load to a model already answering 503s.
+
+**Change:** a new file, `agent/tools/web_search.ts`, containing `export default disableTool()`. This is the documented way to remove one default tool (`docs/concepts/built-in-tools.md`). `defaultTools: false` was not used, because that would remove every default tool. No model, provider, database or extraction change.
+
+**Verified without API calls:**
+- `eve info --json`, before: `bash, read_file, write_file, edit_file, web_fetch, web_search, agent, calculate_landed_cost, compare_suppliers, extract_quotation` (10).
+- `eve info --json`, after: `bash, read_file, write_file, edit_file, web_fetch, agent, calculate_landed_cost, compare_suppliers, extract_quotation` (9). Nothing in it mentions `web_search` or Google Search. 0 errors, 0 warnings.
+- Built manifest (`.output/server/_chunks/node-server.mjs`): eve's default `tools/web_search.ts` is `"shadowed"` by the application's `tools/web_search.ts`, which is `"disabled"`. The three QuoteWise tools are present.
+- `npm test` 269/269 (14 files). `npm run typecheck` clean. `eve build` succeeds. `git diff --check` clean. `tests/live/.results/` unchanged.
+- **Not yet verified live:** that a real `eve dev` turn no longer logs the two Google Search errors. That needs one live turn.
+
+**eve's retries on 503 (inspected, not changed):**
+- eve's model-call retry (`execution/model-port/call/retry.js`) retries an error eve classifies as transient (a 503 is one), **up to 5 attempts**. The waits back off exponentially (about 0.5 s, 1 s, 2 s, 4 s, plus up to 250 ms jitter, capped at 30 s), or follow `Retry-After` / `retry-after-ms` when Google sends it (also capped at 30 s). Each attempt is logged as `model call failed transiently — retrying`, and the run records `model.retried`.
+- The retry function accepts extra policies that can only make it stricter: a "stop" from any policy wins. Those policies are wired inside eve's default harness, though. They're **not exposed** through `defineAgent`, `limits` or any documented option in 1.11.0. `maxRetries` in eve's public types applies only to `decide()` calls.
+- **Conclusion:** eve's retries for the agent's own model calls can't be bounded further without changing framework internals, which we don't do. They are already bounded at 5 attempts per model call, at most about 8 s of backoff plus the calls themselves, unless Google sends a longer `Retry-After`.
+- What we *do* control:
+  - QuoteWise's own extraction call inside `extract_quotation` uses `agent/lib/quote/retry.ts`: at most 4 attempts on a 503, backoff from 2 s, a Google delay over 65 s not waited out, AI SDK retries off, and each attempt cancelled after 240 s. It was not changed in this task.
+  - Removing `web_search` removes one guaranteed failing call per agent step.
+- Options for later, not done:
+  - lower the extraction policy's `maxAttempts` for interactive use;
+  - ask the eve maintainers for a public retry policy;
+  - treat repeated 503s as "try again later" in the instructions.
+
+### Diagnosis of the first live eve extraction (2026-12-13; read-only, no API calls)
+
+- The first real eve conversation called `extract_quotation` for Kaveri Packwell. The tool returned `saved: true`, `quotationId: 1`, status failed.
+- **SQLite (opened read-only):** record 1 exists. Supplier: Kaveri Packwell. Original text preserved exactly. Status `failed`. Stage `timeout`, with the message "No response from the model within 240 s; request cancelled." No quotation data, and no fact, offer or note rows.
+- **Timing:** the tool opened the database at 08:14:15.160 and saved the failure at 08:18:15.181, which is 240.02 s.
+- **Exactly one extraction request.** The timeout applies per attempt and a timeout is never retried. A second attempt would need at least a 2 s backoff, which doesn't fit in the remaining 21 ms.
+- **What it was not:**
+  - a 503, which arrives within about 1 s and would have been retried, ending as `model_call`;
+  - a network timeout (undici's own limit is 300 s);
+  - rate-limit retries running out (that would be `rate_limited` / `quota_exhausted`).
+- **What it was:** no response from Google within the 240 s limit, which was respected. Because the extraction call doesn't stream, a queued or hung request can't be told apart from a slow one.
+- **Same-day context:**
+  - The earlier eve session (08:02–08:07) logged 7 "high demand" 503 retries on eve's own conversational calls.
+  - The extraction session logged no retries and no Google Search errors, which suggests the `web_search` fix works live.
+- **Conclusion:** the failure came from model availability or latency, not from the application.
+- **Gap found:** the production tool had no request-level log, so the diagnosis rested on timestamps. That led to the next entry.
+- **Side effect:** the read-only open created SQLite's `-shm` and `-wal` files (the WAL is 0 bytes and the file is gitignored). The main database file is unchanged.
+
+### Request-level logs for extraction model calls (2026-12-13; no API calls)
+
+**Goal:** every live extraction request can be diagnosed from its own log, without eve's general logs or timestamps.
+
+**Implementation**
+- New module `agent/lib/extraction-log.ts`, `extractionRequestLog({ model, sourceText, supplierName?, eve? })`.
+- It only **observes** the existing `onModelEvent` hook of `extractQuotation`. The extraction code, the retry policy (`retry.ts`) and the 240 s per-attempt timeout are unchanged, and no retries were added.
+- Each line is appended synchronously, so `request_started` is on disk before the request leaves. A write failure is swallowed and reported once on stderr, so extraction never fails because of logging.
+- Files: `.quotewise/logs/extraction-<UTC date>.jsonl`, or `$QUOTEWISE_LOG_DIR`. They are gitignored through `.quotewise`, and `extraction-*.jsonl` is also ignored for a custom folder.
+- `extract_quotation` creates one logger per call. It passes the logger to `extractAndSave` as `onModelEvent`. After saving it writes `extraction_saved` with the quotation id; if saving throws, it writes `extraction_not_saved` and rethrows.
+
+**Events** (each line: `kind: "quotation_extraction"`, `event`, `at`, `extractionId`, `model`, `supplier`, `quote: {chars, sha256 prefix}`, and `eve: {sessionId, turnId, callId}` when called from eve):
+
+| event | when | extra fields |
+| --- | --- | --- |
+| `request_started` | immediately before each API attempt | `requestId`, `attempt`, `timeoutMs` |
+| `response_received` | the model answered (also when the reply then fails parsing) | `requestId`, `attempt`, `durationMs`, `responseLength` |
+| `request_error` | HTTP error, network failure, other API error | `requestId`, `attempt`, `durationMs`, `error: {type: http/network/other, httpStatus, message, body}` (message up to 500 chars, body up to 1,000) |
+| `request_timeout` | our timeout cancelled the request | `requestId`, `attempt`, `durationMs`, `timeoutMs` |
+| `extraction_saved` | the outcome was stored | `quotationId`, `status`, `failureStage` |
+| `extraction_not_saved` | storing failed | `error.message` |
+
+- **Telling calls apart:** each extraction has one `extractionId`. Each attempt has its own `requestId` (`req_<uuid>`) and `attempt` number, shared by that attempt's start and outcome lines.
+- **Extraction vs eve's own calls:** every line has `kind: "quotation_extraction"`, and eve's conversational model calls never go to this file (they're in `.eve/logs/`). The `eve` ids cross-reference the two.
+- **Quotation id:** request events happen before the record exists, so `extraction_saved` links the `extractionId` to the `quotationId`.
+
+**Security and privacy**
+- No prompt, no supplier text and no model reply are logged. The quote is identified by its length and a 16-hex-character SHA-256 prefix (to match repeats without the content); the supplier by name.
+- A failed reply's text is still kept where it was before: in the failed record's `failure_json` in the local database.
+- Every line passes through `redact`, which removes `AIza…` keys, `key=` URL parameters and the configured key value itself.
+- Files stay local. Nothing is sent anywhere.
+
+**Tests:** `tests/extraction-log.test.ts`, 14 tests. The network is blocked: `fetch` is stubbed, counts requests and throws on anything unplanned. A dummy key is used, and the real provider runs.
+- success → `request_started` + `response_received` (duration, response length);
+- 503, 503, then success → three start/error-or-response pairs, attempts 1–3, three distinct request ids, one extraction id, and the retry count unchanged;
+- timeout → `request_started` + `request_timeout`, 1 request, not retried;
+- network failure → `request_error` of type `network`, with the key redacted;
+- logging never changes extraction: for success, 503-then-success, 503 until retries run out (4 requests), 400 (not retried) and timeout, the result `toEqual`s the unlogged result with the same number of requests;
+- a log folder that can't be written doesn't affect extraction;
+- through the eve tool: eve's session, turn and call ids are recorded, and `extraction_saved` carries the quotation id (success, and a failed 400 record with `failureStage: model_call`);
+- no key, prompt, supplier text or model reply appears in the file;
+- `redact` covers all three key forms.
+
+**Fixed while testing:**
+- The existing tool tests (`eve-tools.test.ts`) and `npm run demo:saved` redirected the database to a temporary folder but not the new log folder. One run therefore wrote 108 test lines to the real `.quotewise/logs/`; all were from that run, with no eve session ids.
+- Both now set `QUOTEWISE_LOG_DIR` to their temporary folder, and that stray folder was deleted.
+- The real `.quotewise/quotewise.db` (record 1) was not touched.
+
+**Results:**
+- `npm test` 283/283 (15 files). `npm run typecheck` clean, also with unused-code checks on. `eve build` succeeds. `npm run demo:saved` makes 6 extraction requests and 0 for comparing. `git diff --check` clean.
+- `tests/live/.results/` is unchanged and no API calls were made.
+
+**Limitations**
+- **Not yet seen live:** the first real eve extraction will show whether the Google provider surfaces 503 / network details as expected. The mocks follow the provider's real error path.
+- Logs are never rotated or deleted (one file per UTC day).
+- A slow response still looks like a hang until the timeout, because the call doesn't stream. The log now shows exactly when each attempt started and ended.
 
